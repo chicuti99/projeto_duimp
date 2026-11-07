@@ -36,6 +36,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { toast } from "sonner";
+import { FALLBACK_IA_DESCRICAO, FALLBACK_IA_TITULO } from "@/lib/ia-fallback";
 
 type InputRow = { descricao: string; ncm_informado: string };
 type Operacao = "importacao" | "exportacao" | "ambos";
@@ -73,12 +74,13 @@ type SpreadsheetParseResult = {
 };
 
 // O server aceita até 50, mas o retorno agora inclui descrição LI/DUIMP e
-// justificativa por item. Lotes menores evitam resposta gigante/timeout.
-const MAX_BATCH = 15;
+// justificativa por item. Lotes menores evitam resposta gigante/timeout
+// (com GPT-5.5 + raciocínio medium, 15 itens passavam de 90s).
+const MAX_BATCH = 5;
 const MAX_DESCRIPTION_CHARS = 1800;
 
 // Mensagens que ncm-batch.functions.ts usa pra erros que valem retry
-// automático (sobrecarga/timeout do Gemini — ver classifyNcmBatch). Erros
+// automático (sobrecarga/timeout da IA — ver handleLlmError). Erros
 // de validação/schema não batem aqui e falham na hora, sem retry.
 const RETRYABLE_ERROR_HINT = "sobrecarregado ou demorou demais";
 const MAX_LOTE_RETRIES = 2;
@@ -1193,6 +1195,7 @@ export function BatchClassifier() {
   const [editDraft, setEditDraft] = useState<NcmBatchItem | null>(null);
   const [isSavingHistory, setIsSavingHistory] = useState(false);
   const [historySaved, setHistorySaved] = useState(false);
+  const [lotesGemini, setLotesGemini] = useState<number[]>([]);
 
   async function extractPdfImagesWithRetries(
     images: PdfOcrImage[],
@@ -1232,6 +1235,7 @@ export function BatchClassifier() {
     setEditingIndex(null);
     setEditDraft(null);
     setHistorySaved(false);
+    setLotesGemini([]);
   }
 
   // Chamado tanto pelo palpite inicial (handleFile) quanto pelos <Select>
@@ -1286,6 +1290,7 @@ export function BatchClassifier() {
         const text = await parsePdf(file);
         let parsed = textToRows(text);
         let usedOcr = false;
+        let ocrUsouGemini = false;
 
         if (!parsed.length) {
           const toastId = toast.loading(
@@ -1313,6 +1318,7 @@ export function BatchClassifier() {
                 images,
                 "page",
               );
+              if (extracted.fonte_ia === "gemini") ocrUsouGemini = true;
               extractedRows.push(...normalizeRows(extracted.itens));
 
               toast.loading(
@@ -1329,6 +1335,7 @@ export function BatchClassifier() {
                 renderedImages,
                 "document",
               );
+              if (extracted.fonte_ia === "gemini") ocrUsouGemini = true;
               extractedRows.push(...normalizeRows(extracted.itens));
             }
 
@@ -1360,6 +1367,12 @@ export function BatchClassifier() {
         toast.success(
           `${parsed.length} itens lidos do arquivo${usedOcr ? " via OCR" : ""}`,
         );
+        if (ocrUsouGemini) {
+          toast.warning(`OCR: ${FALLBACK_IA_TITULO}`, {
+            description: `${FALLBACK_IA_DESCRICAO} Confira se todos os itens do PDF foram lidos corretamente.`,
+            duration: 15_000,
+          });
+        }
         return;
       }
       toast.error("Formato não suportado. Use .xlsx, .csv ou .pdf");
@@ -1388,10 +1401,12 @@ export function BatchClassifier() {
     setEditingIndex(null);
     setEditDraft(null);
     setHistorySaved(false);
+    setLotesGemini([]);
     setIsRunning(true);
     setProgress({ loteAtual: 0, totalLotes: lotes.length, itensFeitos: 0 });
 
     const acumulado: NcmBatchItem[] = [];
+    const lotesComGemini: number[] = [];
 
     for (let i = 0; i < lotes.length; i++) {
       setProgress({
@@ -1403,7 +1418,7 @@ export function BatchClassifier() {
       let lastMessage = "Erro desconhecido";
       let sucesso = false;
 
-      // Sobrecarga/timeout do Gemini (504 etc.) costuma ser transitório —
+      // Sobrecarga/timeout da IA (504 etc.) costuma ser transitório —
       // tenta o mesmo lote de novo antes de desistir e abandonar o
       // progresso já feito nos lotes anteriores.
       for (let tentativa = 0; tentativa <= MAX_LOTE_RETRIES; tentativa++) {
@@ -1416,6 +1431,10 @@ export function BatchClassifier() {
             },
           });
           acumulado.push(...resultado.resultados);
+          if (resultado.fonte_ia === "gemini") {
+            lotesComGemini.push(i + 1);
+            setLotesGemini([...lotesComGemini]);
+          }
           setResults([...acumulado]);
           setResultPage(i + 1);
           sucesso = true;
@@ -1450,6 +1469,12 @@ export function BatchClassifier() {
     toast.success(
       `${acumulado.length - rejeitados} itens classificados${rejeitados ? `; ${rejeitados} ignorado(s)` : ""}${lotes.length > 1 ? ` em ${lotes.length} lotes` : ""}`,
     );
+    if (lotesComGemini.length) {
+      toast.warning(FALLBACK_IA_TITULO, {
+        description: `${FALLBACK_IA_DESCRICAO} Lote(s): ${lotesComGemini.join(", ")}.`,
+        duration: 15_000,
+      });
+    }
   }
 
   function formatResultList(items: string[]) {
@@ -1814,6 +1839,18 @@ export function BatchClassifier() {
 
       {results && (
         <div className="space-y-3">
+          {lotesGemini.length > 0 && (
+            <div className="flex gap-3 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+              <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
+              <div>
+                <div className="font-semibold">{FALLBACK_IA_TITULO}</div>
+                <div className="text-muted-foreground">
+                  {FALLBACK_IA_DESCRICAO} Lote(s) afetado(s):{" "}
+                  {lotesGemini.join(", ")}.
+                </div>
+              </div>
+            </div>
+          )}
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div className="space-y-1 text-sm text-muted-foreground">
               <div>

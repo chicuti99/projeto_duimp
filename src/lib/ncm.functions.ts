@@ -1,16 +1,13 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-// Importa o cliente oficial do Google Gen AI
-import { GoogleGenAI, Type, type Part } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import {
-  createManusFallbackError,
-  isRecoverableGeminiError,
-  runManusStructuredOutput,
-} from "@/lib/manus-ai";
-// Se o pacote acima expor de forma diferente na sua árvore, a convenção padrão do SDK atual é:
-// import { GoogleGenAI } from "@google/genai";
+  generateStructured,
+  llmFailureKind,
+  type LlmPart,
+  type LlmProvider,
+} from "@/lib/llm";
 import ws from "ws";
 
 const supabase = createClient(
@@ -35,8 +32,8 @@ const SUPPORTED_ATTACHMENT_MIME_TYPES = [
   "image/webp",
 ] as const;
 
-const GEMINI_TEXT_TIMEOUT_MS = 45_000;
-const GEMINI_ATTACHMENT_TIMEOUT_MS = 120_000;
+const IA_TEXT_TIMEOUT_MS = 45_000;
+const IA_ATTACHMENT_TIMEOUT_MS = 120_000;
 
 const AttachmentSchema = z.object({
   name: z.string().min(1).max(160),
@@ -217,89 +214,7 @@ const ResultSchema = z.object({
 export type NcmResult = z.infer<typeof ResultSchema>;
 export type NcmInput = z.infer<typeof InputSchema>;
 
-// Helper simples para converter Zod Enums/Objects para a tipagem aceita nativamente pelo SDK (JSON Schema standard)
-// O Gemini exige definições limpas de propriedades.
-import zodToJsonSchema from "zod-to-json-schema";
-
-// Remova: import zodToJsonSchema from "zod-to-json-schema";
-
-// Substitua a linha do geminiResponseSchema por:
-const geminiResponseSchema = {
-  type: Type.OBJECT,
-  properties: {
-    natureza_funcional: { type: Type.STRING },
-    nivel_dados: {
-      type: Type.STRING,
-      enum: ["insuficiente", "basico", "razoavel", "completo"],
-    },
-    confianca_maxima_permitida: {
-      type: Type.STRING,
-      enum: ["baixa", "media", "alta", "muito_alta"],
-    },
-    analise_rgi: { type: Type.STRING },
-    perguntas_obrigatorias: { type: Type.ARRAY, items: { type: Type.STRING } },
-    falsos_cognatos_alertados: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
-    },
-    sugestoes_pesquisa: { type: Type.ARRAY, items: { type: Type.STRING } },
-    alertas: { type: Type.ARRAY, items: { type: Type.STRING } },
-    classifications: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          ncm: { type: Type.STRING },
-          descricao: { type: Type.STRING },
-          capitulo: { type: Type.STRING },
-          confianca: {
-            type: Type.STRING,
-            enum: ["muito_alta", "alta", "media", "baixa"],
-          },
-          nivel_risco: { type: Type.STRING, enum: ["baixo", "medio", "alto"] },
-          justificativa: { type: Type.STRING },
-          justificativa_auditavel: { type: Type.STRING },
-          ii_aliquota: { type: Type.STRING },
-          ipi_aliquota: { type: Type.STRING },
-          pis_cofins: { type: Type.STRING },
-          tratamento_administrativo: { type: Type.STRING },
-          observacoes: { type: Type.STRING },
-          descricao_li: { type: Type.STRING },
-          descricao_duimp: { type: Type.STRING },
-        },
-        required: [
-          "ncm",
-          "descricao",
-          "capitulo",
-          "confianca",
-          "nivel_risco",
-          "justificativa",
-          "justificativa_auditavel",
-          "ii_aliquota",
-          "ipi_aliquota",
-          "pis_cofins",
-          "tratamento_administrativo",
-          "observacoes",
-          "descricao_li",
-          "descricao_duimp",
-        ],
-      },
-    },
-  },
-  required: [
-    "natureza_funcional",
-    "nivel_dados",
-    "confianca_maxima_permitida",
-    "analise_rgi",
-    "perguntas_obrigatorias",
-    "falsos_cognatos_alertados",
-    "classifications",
-    "sugestoes_pesquisa",
-    "alertas",
-  ],
-};
-
-const manusResponseSchema = {
+const responseJsonSchema = {
   type: "object",
   properties: {
     natureza_funcional: { type: "string" },
@@ -429,23 +344,10 @@ export const classifyNcm = createServerFn({ method: "POST" })
     return result.data;
   })
   .handler(async ({ data }) => {
-    const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-    if (!GEMINI_API_KEY) {
-      throw new Error("GEMINI_API_KEY não configurada");
-    }
-
-    const geminiTimeoutMs = data.anexos.length
-      ? GEMINI_ATTACHMENT_TIMEOUT_MS
-      : GEMINI_TEXT_TIMEOUT_MS;
-
-    // O SDK já reexecuta automaticamente em erros 429/5xx (até 2 vezes,
-    // por padrão). Mantemos a chamada curta para texto puro, mas damos
-    // mais tempo quando há PDFs/imagens porque a etapa de leitura visual
-    // costuma ultrapassar 30s.
-    const ai = new GoogleGenAI({
-      apiKey: GEMINI_API_KEY,
-      httpOptions: { timeout: geminiTimeoutMs },
-    });
+    // Leitura visual de PDFs/imagens costuma passar de 30s.
+    const timeoutMs = data.anexos.length
+      ? IA_ATTACHMENT_TIMEOUT_MS
+      : IA_TEXT_TIMEOUT_MS;
 
     // CORREÇÃO 2: Adicionamos comandos diretos no systemPrompt reforçando as regras do Zod
     // para blindar contra desvios de letras maiúsculas/acentos nos Enums.
@@ -566,129 +468,52 @@ Exemplo de formato estruturado exigido:
 Gere sempre a estrutura de chaves acima para cada item de classificação. Nunca insira elementos do tipo string diretamente na raiz da lista.
 `;
 
-    const contents: Part[] = [
-      { text: userPrompt },
-      ...data.anexos.flatMap((anexo, index): Part[] => [
+    const content: LlmPart[] = [
+      { type: "text", text: userPrompt },
+      ...data.anexos.flatMap((anexo, index): LlmPart[] => [
         {
+          type: "text",
           text: `Anexo ${index + 1}: "${anexo.name}". Extraia dele apenas informações técnicas e comerciais do produto para apoiar a classificação fiscal.`,
         },
         {
-          inlineData: {
-            mimeType: anexo.mimeType,
-            data: anexo.data,
-          },
+          type: "file",
+          name: anexo.name,
+          mimeType: anexo.mimeType,
+          data: anexo.data,
         },
       ]),
     ];
 
+    let result: { data: NcmResult; provider: LlmProvider };
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents,
-        config: {
-          systemInstruction: systemPrompt,
-          responseMimeType: "application/json",
-          responseSchema: geminiResponseSchema as any,
-          // CORREÇÃO 3: Fixamos a temperatura baixa. Em tarefas de JSON estrito,
-          // valores baixos diminuem as chances do modelo quebrar a estrutura.
-          temperature: 0.0,
-          thinkingConfig: {
-            thinkingBudget: 1024,
-          },
-        },
+      result = await generateStructured({
+        schemaName: "ncm_classificacao",
+        system: systemPrompt,
+        content,
+        jsonSchema: responseJsonSchema,
+        parse: (raw) => ResultSchema.parse(raw),
+        timeoutMs,
+        thinking: true,
       });
-
-      const responseText = response.text;
-      if (!responseText) {
-        throw new Error("Resposta da IA retornou vazia.");
-      }
-
-      const parsed = ResultSchema.parse(JSON.parse(responseText));
-
-      const { data: searchRow, error: searchError } = await supabase
-        .from("ncm_searches")
-        .insert({
-          query: data.query,
-          operation: data.operation,
-          natureza: data.natureza,
-          atributos: {
-            ...(data.atributos ?? {}),
-            anexos: data.anexos.map((anexo) => ({
-              name: anexo.name,
-              mimeType: anexo.mimeType,
-            })),
-          },
-        })
-        .select("id")
-        .single();
-
-      if (searchError) {
-        console.error("Erro ao salvar pesquisa:", searchError);
-        // Não bloqueia o retorno ao usuário — só loga
-      }
-
-      // 2. Insere o resultado vinculado à pesquisa
-      if (searchRow?.id) {
-        const { error: resultError } = await supabase
-          .from("ncm_results")
-          .insert({
-            search_id: searchRow.id,
-            natureza_funcional: parsed.natureza_funcional,
-            nivel_dados: parsed.nivel_dados,
-            confianca_maxima_permitida: parsed.confianca_maxima_permitida,
-            analise_rgi: parsed.analise_rgi,
-            perguntas_obrigatorias: parsed.perguntas_obrigatorias,
-            falsos_cognatos_alertados: parsed.falsos_cognatos_alertados,
-            sugestoes_pesquisa: parsed.sugestoes_pesquisa,
-            alertas: parsed.alertas,
-            classifications: parsed.classifications, // jsonb aceita array de objetos direto
-          });
-
-        if (resultError) {
-          console.error("Erro ao salvar resultado:", resultError);
-        }
-      }
-
-      // --- FIM DO SAVE ---
-      return parsed;
-    } catch (error: any) {
-      if (isRecoverableGeminiError(error)) {
-        try {
-          const manusResult = await runManusStructuredOutput<unknown>({
-            title: "Fallback classificacao NCM",
-            prompt: `${systemPrompt}\n\n${userPrompt}\n\nResponda em portugues do Brasil. Use os anexos, quando houver, apenas como evidencia tecnica do produto. Produza exatamente os campos solicitados no schema estruturado.`,
-            schema: manusResponseSchema,
-            attachments: data.anexos,
-            timeoutMs: 180_000,
-          });
-          const parsed = ResultSchema.parse(manusResult);
-
-          await saveNcmClassification(data, parsed);
-          return parsed;
-        } catch (manusError) {
-          throw createManusFallbackError(error, manusError);
-        }
-      }
-
-      if (error?.status === 429) {
+    } catch (error) {
+      const kind = llmFailureKind(error);
+      if (kind === "rate_limit") {
         throw new Error(
-          "Limite de requisições atingido na API do Gemini. Aguarde um momento.",
+          "Limite de requisições atingido nas APIs de IA. Aguarde um momento.",
         );
       }
-      if (error?.status === 503) {
-        throw new Error(
-          "O serviço de IA está sobrecarregado no momento. Tente novamente em instantes.",
-        );
-      }
-      const message = String(error?.message || error);
-      if (/aborted|abortad|timeout|timed out|deadline/i.test(message)) {
+      if (kind === "unavailable") {
         throw new Error(
           data.anexos.length
-            ? "Erro na classificação de NCM: a leitura dos anexos demorou mais que o esperado. Tente novamente ou envie um PDF/imagem mais enxuto, com apenas as páginas técnicas do produto."
-            : "Erro na classificação de NCM: a IA demorou mais que o esperado para responder. Tente novamente em instantes.",
+            ? "Erro na classificação de NCM: a leitura dos anexos demorou mais que o esperado ou a IA está sobrecarregada. Tente novamente ou envie um PDF/imagem mais enxuto, com apenas as páginas técnicas do produto."
+            : "Erro na classificação de NCM: a IA está sobrecarregada ou demorou mais que o esperado para responder. Tente novamente em instantes.",
         );
       }
-
-      throw new Error(`Erro na classificação de NCM: ${message}`);
+      throw new Error(
+        `Erro na classificação de NCM: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
+
+    await saveNcmClassification(data, result.data);
+    return { ...result.data, fonte_ia: result.provider };
   });

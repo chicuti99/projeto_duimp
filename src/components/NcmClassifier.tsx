@@ -17,13 +17,14 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { classifyNcm, type NcmResult } from "@/lib/ncm.functions";
+import { classifyNcm } from "@/lib/ncm.functions";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
+import { FALLBACK_IA_DESCRICAO, FALLBACK_IA_TITULO } from "@/lib/ia-fallback";
 import {
   Modal,
   ModalOverlay,
@@ -264,6 +265,12 @@ export function NcmClassifier() {
     },
     onSuccess: (data) => {
       console.log("sucesso1111:", data);
+      if (data.fonte_ia === "gemini") {
+        toast.warning(FALLBACK_IA_TITULO, {
+          description: FALLBACK_IA_DESCRICAO,
+          duration: 15_000,
+        });
+      }
     },
     onError: (e: Error) => {
       console.error("erro completo:", e);
@@ -271,7 +278,7 @@ export function NcmClassifier() {
     },
   });
 
-  const result: NcmResult | undefined = mutation.data;
+  const result = mutation.data;
 
   const handleAttachmentFiles = async (files: FileList | null) => {
     if (!files?.length) return;
@@ -678,6 +685,19 @@ export function NcmClassifier() {
 
       {result && (
         <div className="mt-8 space-y-6">
+          {result.fonte_ia === "gemini" && (
+            <Card className="p-4 border-l-4 border-l-amber-500 bg-amber-500/10">
+              <div className="flex gap-3">
+                <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="font-semibold">{FALLBACK_IA_TITULO}</h3>
+                  <p className="text-sm text-muted-foreground">
+                    {FALLBACK_IA_DESCRICAO}
+                  </p>
+                </div>
+              </div>
+            </Card>
+          )}
           <Card className="p-5">
             <div className="grid md:grid-cols-3 gap-4 text-sm">
               <Stat

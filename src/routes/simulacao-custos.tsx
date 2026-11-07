@@ -60,6 +60,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { toast } from "sonner";
+import { FALLBACK_IA_DESCRICAO, FALLBACK_IA_TITULO } from "@/lib/ia-fallback";
 import {
   lookupNcmTributos,
   type NcmTributoLookup,
@@ -1259,6 +1260,12 @@ function SimulacaoCustosPage() {
       toast.success(`IA sugeriu NCM ${result.ncm}`, {
         description: `${result.descricao} — confiança ${result.confianca.replace("_", " ")}. Confirmando na tabela...`,
       });
+      if (result.fonte_ia === "gemini") {
+        toast.warning(FALLBACK_IA_TITULO, {
+          description: FALLBACK_IA_DESCRICAO,
+          duration: 15_000,
+        });
+      }
     } catch (error) {
       toast.error("Não foi possível buscar o NCM com IA.", {
         description: error instanceof Error ? error.message : undefined,

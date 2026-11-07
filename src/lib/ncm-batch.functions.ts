@@ -1,17 +1,16 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { GoogleGenAI, Type } from "@google/genai";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import {
-  createManusFallbackError,
-  isRecoverableGeminiError,
-  runManusStructuredOutput,
-} from "@/lib/manus-ai";
+  generateStructured,
+  llmFailureKind,
+  type LlmPart,
+  type LlmProvider,
+} from "@/lib/llm";
 
 const MAX_DESCRICAO_IA = 1800;
 const MAX_CONTEXTO_IA = 2000;
-const GEMINI_MODEL = "gemini-3.5-flash";
 
 function normalizarDescricao(value: string) {
   const normalized = value.replace(/\s+/g, " ").trim();
@@ -124,110 +123,7 @@ type NcmTributoRow = {
   aliquota_cofins: number | null;
 };
 
-const geminiResponseSchema = {
-  type: Type.OBJECT,
-  properties: {
-    resumo: { type: Type.STRING },
-    resultados: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          classificavel: { type: Type.BOOLEAN },
-          motivo_nao_classificacao: { type: Type.STRING },
-          descricao_original: { type: Type.STRING },
-          natureza_funcional: { type: Type.STRING },
-          nivel_dados: {
-            type: Type.STRING,
-            enum: ["insuficiente", "basico", "razoavel", "completo"],
-          },
-          confianca_maxima_permitida: {
-            type: Type.STRING,
-            enum: ["baixa", "media", "alta", "muito_alta"],
-          },
-          ncm_informado: { type: Type.STRING },
-          ncm_sugerido: { type: Type.STRING },
-          descricao_ncm: { type: Type.STRING },
-          capitulo: { type: Type.STRING },
-          confianca: {
-            type: Type.STRING,
-            enum: ["muito_alta", "alta", "media", "baixa"],
-          },
-          nivel_risco: { type: Type.STRING, enum: ["baixo", "medio", "alto"] },
-          divergencia: { type: Type.BOOLEAN },
-          ii: { type: Type.STRING },
-          ipi: { type: Type.STRING },
-          pis_cofins: { type: Type.STRING },
-          tratamento_administrativo: { type: Type.STRING },
-          observacao: { type: Type.STRING },
-          analise_rgi: { type: Type.STRING },
-          justificativa: { type: Type.STRING },
-          justificativa_auditavel: { type: Type.STRING },
-          descricao_li: { type: Type.STRING },
-          descricao_duimp: { type: Type.STRING },
-          perguntas_obrigatorias: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          falsos_cognatos_alertados: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          alertas: { type: Type.ARRAY, items: { type: Type.STRING } },
-        },
-        required: [
-          "classificavel",
-          "motivo_nao_classificacao",
-          "descricao_original",
-          "natureza_funcional",
-          "nivel_dados",
-          "confianca_maxima_permitida",
-          "ncm_informado",
-          "ncm_sugerido",
-          "descricao_ncm",
-          "capitulo",
-          "confianca",
-          "nivel_risco",
-          "divergencia",
-          "ii",
-          "ipi",
-          "pis_cofins",
-          "tratamento_administrativo",
-          "observacao",
-          "analise_rgi",
-          "justificativa",
-          "justificativa_auditavel",
-          "descricao_li",
-          "descricao_duimp",
-          "perguntas_obrigatorias",
-          "falsos_cognatos_alertados",
-          "alertas",
-        ],
-      },
-    },
-  },
-  required: ["resultados", "resumo"],
-};
-
-const pdfOcrResponseSchema = {
-  type: Type.OBJECT,
-  properties: {
-    itens: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          descricao: { type: Type.STRING },
-          ncm_informado: { type: Type.STRING },
-        },
-        required: ["descricao", "ncm_informado"],
-      },
-    },
-  },
-  required: ["itens"],
-};
-
-const manusBatchResponseSchema = {
+const batchResponseJsonSchema = {
   type: "object",
   properties: {
     resultados: {
@@ -311,7 +207,7 @@ const manusBatchResponseSchema = {
   additionalProperties: false,
 };
 
-const manusPdfOcrResponseSchema = {
+const pdfOcrResponseJsonSchema = {
   type: "object",
   properties: {
     itens: {
@@ -331,41 +227,26 @@ const manusPdfOcrResponseSchema = {
   additionalProperties: false,
 };
 
-function getGeminiClient(timeout = 90_000) {
-  const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-  if (!GEMINI_API_KEY) {
-    throw new Error("GEMINI_API_KEY não configurada");
-  }
-
-  return new GoogleGenAI({
-    apiKey: GEMINI_API_KEY,
-    httpOptions: { timeout },
-  });
-}
-
-function handleGeminiError(
-  error: any,
+// A frase "sobrecarregado ou demorou demais" é reconhecida pelo client
+// (BatchClassifier.tsx, RETRYABLE_ERROR_HINT) para repetir o lote.
+function handleLlmError(
+  error: unknown,
   operation = "classificação em lote",
 ): never {
-  const message = String(error?.message ?? error ?? "");
-  if (
-    error?.status === 429 ||
-    /"code":\s*429|RESOURCE_EXHAUSTED/.test(message)
-  ) {
+  const kind = llmFailureKind(error);
+  if (kind === "rate_limit") {
     throw new Error(
-      "Limite de requisições atingido na API do Gemini. Aguarde um momento.",
+      "Limite de requisições atingido nas APIs de IA. Aguarde um momento.",
     );
   }
-  if (
-    error?.status === 503 ||
-    error?.status === 504 ||
-    /"code":\s*(503|504)|UNAVAILABLE|DEADLINE_EXCEEDED/.test(message)
-  ) {
+  if (kind === "unavailable") {
     throw new Error(
       "O serviço de IA está sobrecarregado ou demorou demais para responder. Tente novamente em instantes.",
     );
   }
-  throw new Error(`Erro na ${operation}: ${message}`);
+  throw new Error(
+    `Erro na ${operation}: ${error instanceof Error ? error.message : String(error)}`,
+  );
 }
 
 function normalizeNcm(value: string) {
@@ -559,8 +440,6 @@ export const extractNcmRowsFromPdfImages = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: unknown) => PdfOcrInputSchema.parse(input))
   .handler(async ({ data }) => {
-    const ai = getGeminiClient(180_000);
-
     const systemPrompt = `Você é um OCR especializado em faturas, proformas, packing lists e cotações em imagem para classificação NCM posterior.
 
 REGRAS:
@@ -579,73 +458,38 @@ REGRAS:
 - Se houver qualquer produto legível na imagem, NÃO retorne lista vazia.
 - Responda estritamente no JSON solicitado.`;
 
-    const contents = [
+    const content: LlmPart[] = [
       {
+        type: "text",
         text: `Extraia os itens da(s) imagem(ns) anexada(s). Modo: ${data.mode}. As imagens estão em alta resolução e podem conter página inteira e recortes da mesma página. Retorne apenas { "itens": [...] }.`,
       },
-      ...data.images.flatMap((image, index) => [
+      ...data.images.flatMap((image, index): LlmPart[] => [
         {
+          type: "text",
           text: `Imagem ${index + 1}: página ${image.page}, tipo "${image.kind}".`,
         },
         {
-          inlineData: {
-            mimeType: image.mimeType,
-            data: image.data,
-          },
+          type: "file",
+          name: `pagina-${image.page}-${index + 1}`,
+          mimeType: image.mimeType,
+          data: image.data,
         },
       ]),
     ];
 
     try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents,
-        config: {
-          systemInstruction: systemPrompt,
-          responseMimeType: "application/json",
-          responseSchema: pdfOcrResponseSchema as any,
-          temperature: 0.0,
-          thinkingConfig: {
-            thinkingBudget: 1024,
-          },
-        },
+      const { data: extracted, provider } = await generateStructured({
+        schemaName: "ocr_itens_pdf",
+        system: systemPrompt,
+        content,
+        jsonSchema: pdfOcrResponseJsonSchema,
+        parse: (raw) => ExtractedPdfItemsSchema.parse(raw),
+        timeoutMs: 180_000,
+        thinking: true,
       });
-
-      const responseText = response.text;
-      if (!responseText) {
-        throw new Error("Resposta da IA retornou vazia.");
-      }
-
-      return ExtractedPdfItemsSchema.parse(JSON.parse(responseText));
-    } catch (error: any) {
-      if (isRecoverableGeminiError(error)) {
-        try {
-          const imageList = data.images
-            .map(
-              (image, index) =>
-                `Imagem ${index + 1}: pagina ${image.page}, tipo "${image.kind}", arquivo anexo manus-ocr-${index + 1}.${image.mimeType === "image/png" ? "png" : "jpg"}.`,
-            )
-            .join("\n");
-
-          const manusResult = await runManusStructuredOutput<unknown>({
-            title: "Fallback OCR NCM PDF",
-            prompt: `${systemPrompt}\n\nExtraia os itens das imagens anexadas. Modo: ${data.mode}.\n\nIMAGENS:\n${imageList}\n\nRetorne apenas os campos solicitados no schema estruturado.`,
-            schema: manusPdfOcrResponseSchema,
-            attachments: data.images.map((image, index) => ({
-              name: `manus-ocr-${index + 1}.${image.mimeType === "image/png" ? "png" : "jpg"}`,
-              mimeType: image.mimeType,
-              data: image.data,
-            })),
-            timeoutMs: 180_000,
-          });
-
-          return ExtractedPdfItemsSchema.parse(manusResult);
-        } catch (manusError) {
-          throw createManusFallbackError(error, manusError);
-        }
-      }
-
-      handleGeminiError(error, "extração OCR do PDF");
+      return { ...extracted, fonte_ia: provider };
+    } catch (error) {
+      handleLlmError(error, "extração OCR do PDF");
     }
   });
 
@@ -653,10 +497,6 @@ export const classifyNcmBatch = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((input: unknown) => InputSchema.parse(input))
   .handler(async ({ data }) => {
-    // Lote pode ter até 50 itens — dá mais folga que o timeout padrão
-    // (1 min) usado na classificação individual.
-    const ai = getGeminiClient(90_000);
-
     const systemPrompt = `Você é auditor-fiscal especialista em classificação de mercadorias (NCM/SH/TEC Mercosul), Siscomex (DUIMP, Catálogo de Produtos, LI/LPCO), órgãos anuentes (RFB, Anvisa, Inmetro, MAPA, Anatel, Decex, Exército, IBAMA, ANP) e RGI/NESH.
 
 Receberá uma LISTA de candidatos extraídos de planilha, invoice, proforma, packing list, cotação ou texto colado. Para cada entrada, retorne um resultado completo no mesmo padrão da classificação individual:
@@ -695,48 +535,27 @@ REGRAS:
 
     const userPrompt = `Operação: ${data.operacao}\nTotal de itens: ${data.itens.length}${contexto}\n\nITENS:\n${lista}\n\nClassifique todos. Retorne EXATAMENTE ${data.itens.length} resultados na mesma ordem.`;
 
+    let result: { data: NcmBatchResult; provider: LlmProvider };
     try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: userPrompt,
-        config: {
-          systemInstruction: systemPrompt,
-          responseMimeType: "application/json",
-          responseSchema: geminiResponseSchema as any,
-          temperature: 0.0,
-          thinkingConfig: {
-            thinkingBudget: 1024,
-          },
-        },
+      // Lote pode ter até 50 itens — dá mais folga que a classificação
+      // individual.
+      result = await generateStructured({
+        schemaName: "ncm_classificacao_lote",
+        system: systemPrompt,
+        content: [{ type: "text", text: userPrompt }],
+        jsonSchema: batchResponseJsonSchema,
+        parse: (raw) => ResultSchema.parse(raw),
+        timeoutMs: 90_000,
+        thinking: true,
       });
-
-      const responseText = response.text;
-      if (!responseText) {
-        throw new Error("Resposta da IA retornou vazia.");
-      }
-
-      return await applyOfficialTributos(
-        ResultSchema.parse(JSON.parse(responseText)),
-      );
-    } catch (error: any) {
-      if (isRecoverableGeminiError(error)) {
-        try {
-          const manusResult = await runManusStructuredOutput<unknown>({
-            title: "Fallback classificacao NCM em lote",
-            prompt: `${systemPrompt}\n\n${userPrompt}\n\nResponda em portugues do Brasil e produza exatamente os campos solicitados no schema estruturado. Mantenha exatamente um resultado por item de entrada, na mesma ordem.`,
-            schema: manusBatchResponseSchema,
-            timeoutMs: 180_000,
-          });
-          return await applyOfficialTributos(ResultSchema.parse(manusResult));
-        } catch (manusError) {
-          throw createManusFallbackError(error, manusError);
-        }
-      }
-
-      // Mensagem reconhecida pelo client (BatchClassifier.runAll) pra
-      // decidir se tenta o lote de novo automaticamente.
-      handleGeminiError(error);
+    } catch (error) {
+      handleLlmError(error);
     }
+
+    return {
+      ...(await applyOfficialTributos(result.data)),
+      fonte_ia: result.provider,
+    };
   });
 
 export const saveNcmBatchResults = createServerFn({ method: "POST" })

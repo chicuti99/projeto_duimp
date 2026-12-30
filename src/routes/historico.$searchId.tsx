@@ -13,6 +13,8 @@ import {
   ResultadoDetalhe,
   type Anexo,
 } from "@/components/HistoricoDetalhe";
+import { ExportarRelatorio } from "@/components/ExportarRelatorio";
+import { itensDoResultado } from "@/lib/relatorio";
 import { RequireAuth, AuthGuardFallback } from "@/components/RequireAuth";
 import { Toaster } from "@/components/ui/sonner";
 import { supabase } from "@/integrations/supabase/client";
@@ -141,6 +143,17 @@ function HistoricoDetailPage() {
                   </div>
                 ) : result ? (
                   <div className="space-y-4">
+                    {search && (
+                      <div className="flex justify-end">
+                        <ExportarRelatorio
+                          getRelatorio={() => ({
+                            titulo: search.query,
+                            data: new Date(search.created_at),
+                            itens: itensDoResultado(search.query, result),
+                          })}
+                        />
+                      </div>
+                    )}
                     <ArquivosOriginais searchId={searchId} anexos={anexos} />
                     <ResultadoDetalhe result={result} />
                   </div>

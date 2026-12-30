@@ -6,7 +6,6 @@ import {
   Loader2,
   FileSpreadsheet,
   FileText,
-  Download,
   AlertTriangle,
   CheckCircle2,
   Trash2,
@@ -25,6 +24,8 @@ import {
 } from "@/lib/ncm-batch.functions";
 import { criarEnvioArquivo } from "@/lib/arquivos.functions";
 import { supabase } from "@/integrations/supabase/client";
+import { ExportarRelatorio } from "@/components/ExportarRelatorio";
+import { itensDoResultado } from "@/lib/relatorio";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -1143,10 +1144,6 @@ export function BatchClassifier() {
     }
   }
 
-  function formatResultList(items: string[]) {
-    return items.filter(Boolean).join("\n");
-  }
-
   function listToEditableText(items: string[]) {
     return items.join("\n");
   }
@@ -1279,45 +1276,6 @@ export function BatchClassifier() {
     } finally {
       setIsSavingHistory(false);
     }
-  }
-
-  function exportXlsx() {
-    if (!results) return;
-    const data = results.map((r) => ({
-      Descrição: r.descricao_original,
-      "Produto classificável": r.classificavel ? "SIM" : "não",
-      "Motivo da não classificação": r.motivo_nao_classificacao,
-      "Natureza funcional": r.natureza_funcional,
-      "Qualidade dos dados": r.nivel_dados,
-      "Teto de confiança": r.confianca_maxima_permitida,
-      "NCM informado": r.ncm_informado,
-      "NCM sugerido": r.ncm_sugerido,
-      "Descrição NCM": r.descricao_ncm,
-      Capítulo: r.capitulo,
-      Confiança: r.confianca,
-      "Risco fiscal": r.nivel_risco,
-      Divergência: r.divergencia ? "SIM" : "não",
-      II: r.ii,
-      IPI: r.ipi,
-      "PIS/COFINS": r.pis_cofins,
-      "Tratamento administrativo": r.tratamento_administrativo,
-      Observação: r.observacao,
-      "Análise RGI": r.analise_rgi,
-      Justificativa: r.justificativa,
-      "Justificativa auditável": r.justificativa_auditavel,
-      "Descrição sugerida LI": r.descricao_li,
-      "Descrição sugerida DUIMP": r.descricao_duimp,
-      "Perguntas obrigatórias": formatResultList(r.perguntas_obrigatorias),
-      "Falsos cognatos": formatResultList(r.falsos_cognatos_alertados),
-      Alertas: formatResultList(r.alertas),
-    }));
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Classificação");
-    XLSX.writeFile(
-      wb,
-      `classificacao-ncm-${new Date().toISOString().slice(0, 10)}.xlsx`,
-    );
   }
 
   const resultPageCount = Math.max(
@@ -1711,14 +1669,24 @@ export function BatchClassifier() {
                 Próximo
                 <ChevronRight className="h-4 w-4" />
               </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={exportXlsx}
-              >
-                <Download className="h-4 w-4 mr-1" /> Exportar XLSX
-              </Button>
+              <ExportarRelatorio
+                disabled={
+                  isRunning ||
+                  editingIndex !== null ||
+                  !results.some((r) => r.classificavel)
+                }
+                getRelatorio={() => ({
+                  titulo: arquivo?.name ?? "Lista de produtos",
+                  data: new Date(),
+                  itens: results
+                    .filter((r) => r.classificavel)
+                    .flatMap((r) =>
+                      itensDoResultado(r.descricao_original, {
+                        classifications: [r],
+                      }),
+                    ),
+                })}
+              />
             </div>
           </div>
           <div className="overflow-x-auto border rounded-md">

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Tables } from "@/integrations/supabase/types";
+import { getClassifications, getList, getText } from "@/lib/classificacao-registro";
 import { criarLinkDownload } from "@/lib/arquivos.functions";
 
 export type Anexo = { name: string; path?: string };
@@ -257,41 +258,6 @@ export function ResultadoDetalhe({ result }: { result: Tables<"ncm_results"> }) 
       </div>
     </div>
   );
-}
-
-export function getClassifications(value: unknown): Array<Record<string, unknown>> {
-  return Array.isArray(value)
-    ? value.filter(
-        (item): item is Record<string, unknown> =>
-          Boolean(item) && typeof item === "object" && !Array.isArray(item),
-      )
-    : [];
-}
-
-function stringifyDetail(value: unknown) {
-  if (typeof value === "string") return value.trim();
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return "";
-}
-
-export function getText(source: Record<string, unknown>, ...keys: string[]) {
-  for (const key of keys) {
-    const value = stringifyDetail(source[key]);
-    if (value) return value;
-  }
-
-  return "-";
-}
-
-function getList(source: Record<string, unknown>, key: string) {
-  const value = source[key];
-  if (!Array.isArray(value)) return [];
-
-  return value
-    .map((item) => stringifyDetail(item))
-    .filter((item) => item.length > 0);
 }
 
 function DetailStat({ label, value }: { label: string; value: string }) {

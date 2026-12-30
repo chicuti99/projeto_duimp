@@ -18,6 +18,8 @@ import {
   X,
 } from "lucide-react";
 import { classifyNcm } from "@/lib/ncm.functions";
+import { ExportarRelatorio } from "@/components/ExportarRelatorio";
+import { itensDoResultado } from "@/lib/relatorio";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -691,6 +693,19 @@ export function NcmClassifier() {
 
       {result && (
         <div className="mt-8 space-y-6">
+          <div className="flex justify-end">
+            <ExportarRelatorio
+              getRelatorio={() => {
+                // O texto do campo pode ter mudado depois da classificação.
+                const produto = mutation.variables ?? query;
+                return {
+                  titulo: produto,
+                  data: new Date(),
+                  itens: itensDoResultado(produto, result),
+                };
+              }}
+            />
+          </div>
           {result.fonte_ia === "gemini" && (
             <Card className="p-4 border-l-4 border-l-amber-500 bg-amber-500/10">
               <div className="flex gap-3">

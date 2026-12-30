@@ -4,10 +4,11 @@ import { ArrowLeft, ChevronDown, ChevronRight, Loader2 } from "lucide-react";
 import {
   ArquivosOriginais,
   ResultadoDetalhe,
-  getClassifications,
-  getText,
   type Anexo,
 } from "@/components/HistoricoDetalhe";
+import { getClassifications, getText } from "@/lib/classificacao-registro";
+import { ExportarRelatorio } from "@/components/ExportarRelatorio";
+import { itensDoResultado } from "@/lib/relatorio";
 import { AuthGuardFallback, RequireAuth } from "@/components/RequireAuth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -161,10 +162,22 @@ function HistoricoDocumentoPage() {
                     anexos={dados.anexos}
                   />
 
-                  <div className="flex items-center justify-between gap-3">
-                    <p className="text-sm text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="mr-auto text-sm text-muted-foreground">
                       Clique em um item para ver a análise completa.
                     </p>
+                    <ExportarRelatorio
+                      getRelatorio={() => ({
+                        titulo: dados.documento.titulo,
+                        data: new Date(dados.documento.created_at),
+                        itens: linhas.flatMap(({ item, resultado }) =>
+                          itensDoResultado(
+                            item.query,
+                            resultado ?? { classifications: [] },
+                          ),
+                        ),
+                      })}
+                    />
                     <Button
                       type="button"
                       size="sm"

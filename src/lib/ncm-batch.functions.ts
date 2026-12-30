@@ -115,6 +115,8 @@ const SaveBatchInputSchema = z.object({
     .optional()
     .default(""),
   total_itens_lote: z.number().int().min(1).optional(),
+  // Nome do arquivo de origem; ausente quando a lista foi colada.
+  documento: z.string().max(255).optional(),
   // Já enviado ao Storage pelo navegador (ver criarEnvioArquivo).
   arquivo: z
     .object({
@@ -296,6 +298,8 @@ async function saveBatchNcmClassifications(
     return { saved: 0, ignored: data.resultados.length, failed: 0 };
   }
 
+  // Une os itens deste salvamento em um único documento no histórico.
+  const loteId = crypto.randomUUID();
   let saved = 0;
   let failed = 0;
 
@@ -308,6 +312,8 @@ async function saveBatchNcmClassifications(
         natureza: "nao_sei",
         atributos: {
           origem: "classificacao_em_lote",
+          lote_id: loteId,
+          documento: data.documento ?? null,
           contexto: data.contexto,
           total_itens_lote: data.total_itens_lote ?? data.resultados.length,
           indice_item_lote: index + 1,

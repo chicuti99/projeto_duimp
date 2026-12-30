@@ -17,6 +17,7 @@ import { Route as ClassificacaoRouteImport } from './routes/classificacao'
 import { Route as CadastroRouteImport } from './routes/cadastro'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as HistoricoSearchIdRouteImport } from './routes/historico.$searchId'
+import { Route as HistoricoDocumentoSearchIdRouteImport } from './routes/historico.documento.$searchId'
 
 const SimulacaoCustosRoute = SimulacaoCustosRouteImport.update({
   id: '/simulacao-custos',
@@ -58,6 +59,12 @@ const HistoricoSearchIdRoute = HistoricoSearchIdRouteImport.update({
   path: '/$searchId',
   getParentRoute: () => HistoricoRoute,
 } as any)
+const HistoricoDocumentoSearchIdRoute =
+  HistoricoDocumentoSearchIdRouteImport.update({
+    id: '/documento/$searchId',
+    path: '/documento/$searchId',
+    getParentRoute: () => HistoricoRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -68,6 +75,7 @@ export interface FileRoutesByFullPath {
   '/redefinir-senha': typeof RedefinirSenhaRoute
   '/simulacao-custos': typeof SimulacaoCustosRoute
   '/historico/$searchId': typeof HistoricoSearchIdRoute
+  '/historico/documento/$searchId': typeof HistoricoDocumentoSearchIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -78,6 +86,7 @@ export interface FileRoutesByTo {
   '/redefinir-senha': typeof RedefinirSenhaRoute
   '/simulacao-custos': typeof SimulacaoCustosRoute
   '/historico/$searchId': typeof HistoricoSearchIdRoute
+  '/historico/documento/$searchId': typeof HistoricoDocumentoSearchIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -89,6 +98,7 @@ export interface FileRoutesById {
   '/redefinir-senha': typeof RedefinirSenhaRoute
   '/simulacao-custos': typeof SimulacaoCustosRoute
   '/historico/$searchId': typeof HistoricoSearchIdRoute
+  '/historico/documento/$searchId': typeof HistoricoDocumentoSearchIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -101,6 +111,7 @@ export interface FileRouteTypes {
     | '/redefinir-senha'
     | '/simulacao-custos'
     | '/historico/$searchId'
+    | '/historico/documento/$searchId'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -111,6 +122,7 @@ export interface FileRouteTypes {
     | '/redefinir-senha'
     | '/simulacao-custos'
     | '/historico/$searchId'
+    | '/historico/documento/$searchId'
   id:
     | '__root__'
     | '/'
@@ -121,6 +133,7 @@ export interface FileRouteTypes {
     | '/redefinir-senha'
     | '/simulacao-custos'
     | '/historico/$searchId'
+    | '/historico/documento/$searchId'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -191,15 +204,24 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof HistoricoSearchIdRouteImport
       parentRoute: typeof HistoricoRoute
     }
+    '/historico/documento/$searchId': {
+      id: '/historico/documento/$searchId'
+      path: '/documento/$searchId'
+      fullPath: '/historico/documento/$searchId'
+      preLoaderRoute: typeof HistoricoDocumentoSearchIdRouteImport
+      parentRoute: typeof HistoricoRoute
+    }
   }
 }
 
 interface HistoricoRouteChildren {
   HistoricoSearchIdRoute: typeof HistoricoSearchIdRoute
+  HistoricoDocumentoSearchIdRoute: typeof HistoricoDocumentoSearchIdRoute
 }
 
 const HistoricoRouteChildren: HistoricoRouteChildren = {
   HistoricoSearchIdRoute: HistoricoSearchIdRoute,
+  HistoricoDocumentoSearchIdRoute: HistoricoDocumentoSearchIdRoute,
 }
 
 const HistoricoRouteWithChildren = HistoricoRoute._addFileChildren(

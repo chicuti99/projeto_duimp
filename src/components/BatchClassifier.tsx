@@ -1237,6 +1237,7 @@ export function BatchClassifier() {
       const response = await saveBatchFn({
         data: {
           arquivo: arquivoSalvo,
+          documento: arquivo?.name.slice(0, 255),
           resultados: results,
           operacao,
           contexto,

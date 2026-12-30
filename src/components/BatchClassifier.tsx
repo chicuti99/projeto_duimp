@@ -19,6 +19,7 @@ import {
 import {
   classifyNcmBatch,
   extractNcmRowsFromPdfImages,
+  locateProductRows,
   saveNcmBatchResults,
   type NcmBatchItem,
 } from "@/lib/ncm-batch.functions";
@@ -27,6 +28,7 @@ import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Select,
@@ -36,9 +38,29 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { toast } from "sonner";
-import { FALLBACK_IA_DESCRICAO, FALLBACK_IA_TITULO } from "@/lib/ia-fallback";
+import {
+  MAX_DESCRIPTION_CHARS,
+  NONE_COLUMN,
+  closestToCount,
+  describeWorkbookForAi,
+  findReadingByCount,
+  formatNcm,
+  mapRawRows,
+  normalizeHeader,
+  normalizeRows,
+  parseSpreadsheetWorkbook,
+  readAiBlocks,
+  removeRepeatedProducts,
+  type InputRow,
+  type SpreadsheetParseResult,
+} from "@/lib/planilha";
+import {
+  FALLBACK_IA_TITULO,
+  descricaoFallback,
+  type MotivoReserva,
+} from "@/lib/ia-fallback";
 
-type InputRow = { descricao: string; ncm_informado: string };
+type LoteGemini = { lote: number; motivo?: MotivoReserva };
 type Operacao = "importacao" | "exportacao" | "ambos";
 type PdfTextToken = {
   text: string;
@@ -54,30 +76,11 @@ type PdfOcrImage = {
   data: string;
   kind: string;
 };
-type SpreadsheetSheetCandidate = {
-  sheetName: string;
-  rawRows: Record<string, unknown>[];
-  mappedRows: InputRow[];
-  descKey: string;
-  ncmKey: string;
-  score: number;
-  rowIds: Set<string>;
-};
-type SpreadsheetParseResult = {
-  rawRows: Record<string, unknown>[];
-  columns: string[];
-  rows: InputRow[];
-  descKey: string;
-  ncmKey: string;
-  includedSheets: string[];
-  skippedSheets: string[];
-};
-
 // O server aceita até 50, mas o retorno agora inclui descrição LI/DUIMP e
 // justificativa por item. Lotes menores evitam resposta gigante/timeout
-// (com GPT-5.5 + raciocínio medium, 15 itens passavam de 90s).
-const MAX_BATCH = 5;
-const MAX_DESCRIPTION_CHARS = 1800;
+// (com GPT-5.5 + raciocínio low, 5 itens levaram ~60s num pedido reduzido).
+const MAX_BATCH = 3;
+const LOTES_SIMULTANEOS = 2;
 
 // Mensagens que ncm-batch.functions.ts usa pra erros que valem retry
 // automático (sobrecarga/timeout da IA — ver handleLlmError). Erros
@@ -86,9 +89,9 @@ const RETRYABLE_ERROR_HINT = "sobrecarregado ou demorou demais";
 const MAX_LOTE_RETRIES = 2;
 const RETRY_DELAY_MS = 3000;
 const NCM_PATTERN = /\b(?:\d{4}\.\d{2}\.\d{2}|\d{8})\b/g;
-const SHEET_COLUMN = "Aba";
-const DETECTED_DESC_COLUMN = "Descrição detectada";
-const DETECTED_NCM_COLUMN = "NCM detectado";
+// Linhas da lista de conferência renderizadas por vez.
+const PREVIEW_PAGE = 100;
+const MAX_QUANTIDADE = 10_000;
 const PDF_OCR_MAX_PAGES = 25;
 const PDF_OCR_TARGET_WIDTH = 2600;
 const PDF_OCR_MIN_SCALE = 2.2;
@@ -107,491 +110,6 @@ function chunk<T>(items: T[], size: number): T[][] {
     chunks.push(items.slice(i, i + size));
   }
   return chunks;
-}
-
-function normalizeRow(row: InputRow): InputRow | null {
-  const normalized = row.descricao.replace(/\s+/g, " ").trim();
-  const descricao =
-    normalized.length > MAX_DESCRIPTION_CHARS
-      ? `${normalized.slice(0, MAX_DESCRIPTION_CHARS - 18).trim()}… [texto reduzido]`
-      : normalized;
-  if (descricao.length < 2) return null;
-  return { descricao, ncm_informado: row.ncm_informado.trim() };
-}
-
-function normalizeRows(input: InputRow[]) {
-  return input.map(normalizeRow).filter((row): row is InputRow => Boolean(row));
-}
-
-function formatNcm(value: string) {
-  const digits = value.replace(/\D/g, "");
-  if (digits.length !== 8) return "";
-  return `${digits.slice(0, 4)}.${digits.slice(4, 6)}.${digits.slice(6, 8)}`;
-}
-
-// Sentinela pro <Select> de NCM — Radix não aceita SelectItem value="".
-const NONE_COLUMN = "__nenhuma__";
-
-function normalizeHeader(value: string) {
-  return value
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]/g, "");
-}
-
-const DESCRICAO_HEADER_HINTS = [
-  "produto",
-  "mercadoria",
-  "item",
-  "goods",
-  "commodity",
-  "especificacao",
-  "discriminacao",
-  "nomeproduto",
-  "productname",
-  "codigo",
-  "codigoproduto",
-  "code",
-  "sku",
-  "partnumber",
-  "modelo",
-  "model",
-  "referencia",
-  "reference",
-];
-const NCM_HEADER_HINTS = ["ncm", "nbm", "sh", "hscode", "harmonizedcode"];
-const PRODUCT_LIST_HEADER_HINTS = DESCRICAO_HEADER_HINTS.filter(
-  (hint) => hint !== "item",
-);
-const ROW_ID_HEADER_HINTS = [
-  "codigo",
-  "code",
-  "sku",
-  "partnumber",
-  "modelo",
-  "model",
-  "referencia",
-  "reference",
-];
-const QUANTITY_PRICE_HEADER_HINTS = [
-  "quantidade",
-  "quantity",
-  "qty",
-  "preco",
-  "price",
-  "subtotal",
-  "total",
-];
-
-function sampleColumnValues(
-  rows: Record<string, unknown>[],
-  key: string,
-  limit = 40,
-): string[] {
-  const values: string[] = [];
-  for (const row of rows) {
-    if (values.length >= limit) break;
-    const value = String(row[key] ?? "").trim();
-    if (value) values.push(value);
-  }
-  return values;
-}
-
-// Planilhas de clientes não seguem um formato fixo — nome de cabeçalho
-// sozinho engana fácil (ex.: coluna "Item" com só o número da linha
-// vencia "Description" só por estar na lista de sinônimos). Por isso o
-// conteúdo pesa mais que o nome: penaliza colunas majoritariamente
-// numéricas (índice, quantidade, código) e premia texto mais longo e
-// variado, que é como descrição de produto normalmente se parece.
-function scoreDescricaoColumn(key: string, values: string[]): number {
-  if (!values.length) return -Infinity;
-
-  const header = normalizeHeader(key);
-  let score = 0;
-  if (header.includes("descr")) score += 4;
-  else if (DESCRICAO_HEADER_HINTS.some((hint) => header.includes(hint)))
-    score += 2;
-
-  const numericRatio =
-    values.filter((v) => /^-?\d+([.,]\d+)?$/.test(v)).length / values.length;
-  score -= numericRatio * 6;
-
-  const avgLength =
-    values.reduce((sum, v) => sum + v.length, 0) / values.length;
-  score += Math.min(avgLength / 8, 4);
-
-  const uniqueRatio =
-    new Set(values.map((v) => v.toLowerCase())).size / values.length;
-  score += uniqueRatio * 1.5;
-
-  return score;
-}
-
-// Mesma lógica pro NCM: o conteúdo batendo o padrão XXXX.XX.XX pesa bem
-// mais que o nome da coluna — assim uma coluna "Cód. Fiscal" com NCMs de
-// verdade vence uma "NCM" vazia ou com outra coisa dentro.
-function scoreNcmColumn(key: string, values: string[]): number {
-  if (!values.length) return -Infinity;
-
-  const header = normalizeHeader(key);
-  let score = 0;
-  if (NCM_HEADER_HINTS.some((hint) => header === hint || header.includes(hint)))
-    score += 2;
-
-  const ncmLikeRatio =
-    values.filter((v) => /^\d{4}\.?\d{2}\.?\d{2}$/.test(v.replace(/\s/g, "")))
-      .length / values.length;
-  score += ncmLikeRatio * 6;
-
-  return score;
-}
-
-// Só o palpite inicial — o usuário confere/troca as colunas na UI antes
-// de classificar (ver <Select> de mapeamento em BatchClassifier).
-function guessColumns(rows: Record<string, unknown>[]): {
-  descKey: string;
-  ncmKey: string;
-} {
-  const keys = Object.keys(rows[0] ?? {});
-  if (!keys.length) return { descKey: "", ncmKey: NONE_COLUMN };
-
-  let descKey = keys[0];
-  let bestDescScore = -Infinity;
-  let ncmKey = NONE_COLUMN;
-  let bestNcmScore = 0; // exige sinal mínimo de conteúdo/nome pra sugerir alguma coluna
-
-  for (const key of keys) {
-    const values = sampleColumnValues(rows, key);
-
-    const descScore = scoreDescricaoColumn(key, values);
-    if (descScore > bestDescScore) {
-      bestDescScore = descScore;
-      descKey = key;
-    }
-
-    const ncmScore = scoreNcmColumn(key, values);
-    if (ncmScore > bestNcmScore) {
-      bestNcmScore = ncmScore;
-      ncmKey = key;
-    }
-  }
-
-  return { descKey, ncmKey };
-}
-
-function mapRawRows(
-  rows: Record<string, unknown>[],
-  descKey: string,
-  ncmKey: string,
-): InputRow[] {
-  if (!descKey) return [];
-  return rows.map((r) => ({
-    descricao: String(r[descKey] ?? "").trim(),
-    ncm_informado:
-      ncmKey && ncmKey !== NONE_COLUMN ? String(r[ncmKey] ?? "").trim() : "",
-  }));
-}
-
-function cellToText(value: unknown) {
-  if (value === null || value === undefined) return "";
-  return String(value).replace(/\s+/g, " ").trim();
-}
-
-function makeUniqueHeader(rawHeader: unknown[], width: number) {
-  const seen = new Map<string, number>();
-
-  return Array.from({ length: width }, (_, index) => {
-    const base =
-      cellToText(rawHeader[index]) || `Coluna ${XLSX.utils.encode_col(index)}`;
-    const count = seen.get(base) ?? 0;
-    seen.set(base, count + 1);
-    return count ? `${base} ${count + 1}` : base;
-  });
-}
-
-function makeGenericHeaders(width: number) {
-  return Array.from(
-    { length: width },
-    (_, index) => `Coluna ${XLSX.utils.encode_col(index)}`,
-  );
-}
-
-function hasHeaderIntent(row: unknown[]) {
-  const headers = row
-    .map((cell) => normalizeHeader(cellToText(cell)))
-    .filter(Boolean);
-
-  return headers.some(
-    (header) =>
-      PRODUCT_LIST_HEADER_HINTS.some((hint) => header.includes(hint)) ||
-      NCM_HEADER_HINTS.some((hint) => header.includes(hint)) ||
-      QUANTITY_PRICE_HEADER_HINTS.some((hint) => header.includes(hint)),
-  );
-}
-
-function scoreHeaderRow(row: unknown[], followingRows: unknown[][]) {
-  const headers = row
-    .map((cell) => normalizeHeader(cellToText(cell)))
-    .filter(Boolean);
-  if (headers.length < 2) return -Infinity;
-
-  let score = headers.length;
-  score +=
-    headers.filter((header) =>
-      PRODUCT_LIST_HEADER_HINTS.some((hint) => header.includes(hint)),
-    ).length * 5;
-  score +=
-    headers.filter((header) =>
-      NCM_HEADER_HINTS.some((hint) => header.includes(hint)),
-    ).length * 4;
-  score += headers.filter((header) =>
-    QUANTITY_PRICE_HEADER_HINTS.some((hint) => header.includes(hint)),
-  ).length;
-  score +=
-    followingRows.filter((nextRow) => nextRow.some((cell) => cellToText(cell)))
-      .length * 0.25;
-
-  return score;
-}
-
-function sheetToRows(sheet: XLSX.WorkSheet): Record<string, unknown>[] {
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    defval: "",
-    blankrows: false,
-  });
-  if (!matrix.length) return [];
-
-  const width = Math.max(...matrix.map((row) => row.length));
-  let headerIndex = 0;
-  let bestScore = -Infinity;
-  const searchLimit = Math.min(matrix.length, 25);
-
-  for (let index = 0; index < searchLimit; index++) {
-    const score = scoreHeaderRow(
-      matrix[index] ?? [],
-      matrix.slice(index + 1, index + 6),
-    );
-    if (score > bestScore) {
-      bestScore = score;
-      headerIndex = index;
-    }
-  }
-
-  const hasDetectedHeader = hasHeaderIntent(matrix[headerIndex] ?? []);
-  const headers = hasDetectedHeader
-    ? makeUniqueHeader(matrix[headerIndex] ?? [], width)
-    : makeGenericHeaders(width);
-  return matrix
-    .slice(hasDetectedHeader ? headerIndex + 1 : 0)
-    .map((row) => {
-      const record: Record<string, unknown> = {};
-      headers.forEach((header, index) => {
-        record[header] = row[index] ?? "";
-      });
-      return record;
-    })
-    .filter((row) => Object.values(row).some((value) => cellToText(value)));
-}
-
-function hasProductColumnIntent(keys: string[]) {
-  return keys.some((key) => {
-    const header = normalizeHeader(key);
-    return PRODUCT_LIST_HEADER_HINTS.some((hint) => header.includes(hint));
-  });
-}
-
-function looksLikeProductCode(value: string) {
-  const text = value.trim();
-  if (text.length < 4 || text.length > 120) return false;
-  if (/^-?\d+([.,]\d+)?$/.test(text)) return false;
-  if (/^\d{4}\.?\d{2}\.?\d{2}$/.test(text.replace(/\s/g, ""))) return false;
-
-  return /[A-Za-z]/.test(text) && /\d/.test(text);
-}
-
-function scoreProductCodeColumn(values: string[]): number {
-  if (values.length < 2) return -Infinity;
-
-  const codeRatio =
-    values.filter((value) => looksLikeProductCode(value)).length /
-    values.length;
-  const uniqueRatio =
-    new Set(values.map((value) => value.toLowerCase())).size / values.length;
-  const avgLength =
-    values.reduce((sum, value) => sum + value.length, 0) / values.length;
-
-  return codeRatio * 8 + uniqueRatio * 1.5 + Math.min(avgLength / 12, 2);
-}
-
-function hasProductContentIntent(rows: Record<string, unknown>[]) {
-  const keys = Object.keys(rows[0] ?? {});
-  return keys.some(
-    (key) => scoreProductCodeColumn(sampleColumnValues(rows, key)) >= 6,
-  );
-}
-
-function selectRowIdKey(keys: string[]) {
-  return (
-    keys.find((key) => {
-      const header = normalizeHeader(key);
-      return ROW_ID_HEADER_HINTS.some((hint) => header.includes(hint));
-    }) ??
-    keys.find((key) => normalizeHeader(key) === "item") ??
-    ""
-  );
-}
-
-function getCandidateRowIds(rows: Record<string, unknown>[]) {
-  const keys = Object.keys(rows[0] ?? {});
-  const idKey = selectRowIdKey(keys);
-  const values = new Set<string>();
-  if (!idKey) return values;
-
-  for (const row of rows) {
-    const value = normalizeHeader(cellToText(row[idKey]));
-    if (value) values.add(value);
-  }
-
-  return values;
-}
-
-function overlapRatio(a: Set<string>, b: Set<string>) {
-  const smaller = a.size <= b.size ? a : b;
-  const larger = a.size <= b.size ? b : a;
-  if (!smaller.size) return 0;
-
-  let overlap = 0;
-  for (const value of smaller) {
-    if (larger.has(value)) overlap += 1;
-  }
-  return overlap / smaller.size;
-}
-
-function buildSheetCandidate(
-  sheetName: string,
-  rawRows: Record<string, unknown>[],
-): SpreadsheetSheetCandidate | null {
-  const keys = Object.keys(rawRows[0] ?? {});
-  const hasHeaderProductIntent = hasProductColumnIntent(keys);
-  const hasContentProductIntent = hasProductContentIntent(rawRows);
-  if (!keys.length || (!hasHeaderProductIntent && !hasContentProductIntent))
-    return null;
-
-  const guess = guessColumns(rawRows);
-  const mappedRows = normalizeRows(
-    mapRawRows(rawRows, guess.descKey, guess.ncmKey),
-  );
-  if (mappedRows.length < 2) return null;
-
-  const descValues = sampleColumnValues(rawRows, guess.descKey);
-  const descScore = scoreDescricaoColumn(guess.descKey, descValues);
-  const descHeader = normalizeHeader(guess.descKey);
-  const hasStrongDescriptionHeader =
-    descHeader.includes("descr") ||
-    ["produto", "mercadoria", "productname"].some((hint) =>
-      descHeader.includes(hint),
-    );
-  const hasCodeOnlyHeader = ROW_ID_HEADER_HINTS.some((hint) =>
-    descHeader.includes(hint),
-  );
-
-  let score = Math.min(mappedRows.length, 80) * 0.25 + Math.max(0, descScore);
-  if (hasStrongDescriptionHeader) score += 8;
-  else if (hasCodeOnlyHeader) score += 2;
-  if (hasContentProductIntent) score += 3;
-  if (guess.ncmKey !== NONE_COLUMN) score += 4;
-
-  return {
-    sheetName,
-    rawRows,
-    mappedRows,
-    descKey: guess.descKey,
-    ncmKey: guess.ncmKey,
-    score,
-    rowIds: getCandidateRowIds(rawRows),
-  };
-}
-
-function parseSpreadsheetWorkbook(wb: XLSX.WorkBook): SpreadsheetParseResult {
-  const candidates = wb.SheetNames.map((sheetName) => {
-    const sheet = wb.Sheets[sheetName];
-    return sheet ? buildSheetCandidate(sheetName, sheetToRows(sheet)) : null;
-  }).filter((candidate): candidate is SpreadsheetSheetCandidate =>
-    Boolean(candidate),
-  );
-
-  const selected: SpreadsheetSheetCandidate[] = [];
-  const skippedSheets: string[] = [];
-
-  for (const candidate of [...candidates].sort((a, b) => b.score - a.score)) {
-    const duplicateOfBetterSheet = selected.some(
-      (selectedCandidate) =>
-        overlapRatio(candidate.rowIds, selectedCandidate.rowIds) >= 0.75,
-    );
-
-    if (duplicateOfBetterSheet) {
-      skippedSheets.push(candidate.sheetName);
-    } else {
-      selected.push(candidate);
-    }
-  }
-
-  const combinedRawRows = selected.flatMap((candidate) =>
-    candidate.rawRows.flatMap((row) => {
-      const detectedDescription = cellToText(row[candidate.descKey]);
-      const detectedNcm =
-        candidate.ncmKey && candidate.ncmKey !== NONE_COLUMN
-          ? cellToText(row[candidate.ncmKey])
-          : "";
-      if (
-        !normalizeRow({
-          descricao: detectedDescription,
-          ncm_informado: detectedNcm,
-        })
-      )
-        return [];
-
-      return [
-        {
-          [DETECTED_DESC_COLUMN]: detectedDescription,
-          [DETECTED_NCM_COLUMN]: detectedNcm,
-          [SHEET_COLUMN]: candidate.sheetName,
-          ...row,
-        },
-      ];
-    }),
-  );
-  const originalColumns = Array.from(
-    new Set(combinedRawRows.flatMap((row) => Object.keys(row))),
-  );
-  const columns = [
-    DETECTED_DESC_COLUMN,
-    DETECTED_NCM_COLUMN,
-    SHEET_COLUMN,
-    ...originalColumns.filter(
-      (column) =>
-        ![DETECTED_DESC_COLUMN, DETECTED_NCM_COLUMN, SHEET_COLUMN].includes(
-          column,
-        ),
-    ),
-  ];
-  const rows = normalizeRows(
-    mapRawRows(combinedRawRows, DETECTED_DESC_COLUMN, DETECTED_NCM_COLUMN),
-  );
-
-  return {
-    rawRows: combinedRawRows,
-    columns,
-    rows,
-    descKey: DETECTED_DESC_COLUMN,
-    ncmKey: rows.some((row) => row.ncm_informado)
-      ? DETECTED_NCM_COLUMN
-      : NONE_COLUMN,
-    includedSheets: selected.map((candidate) => candidate.sheetName),
-    skippedSheets,
-  };
 }
 
 function tokenFromPdfItem(item: any): PdfTextToken | null {
@@ -1167,13 +685,19 @@ function textToRows(text: string): InputRow[] {
 
 export function BatchClassifier() {
   const [rows, setRows] = useState<InputRow[]>([]);
+  // Índices de `rows` desmarcados pelo usuário na lista de conferência.
+  const [desmarcados, setDesmarcados] = useState<Set<number>>(new Set());
+  const [previewLimit, setPreviewLimit] = useState(PREVIEW_PAGE);
+  const [quantidadeInput, setQuantidadeInput] = useState("");
+  const [arquivo, setArquivo] = useState<File | null>(null);
+  const [isReading, setIsReading] = useState(false);
   const [results, setResults] = useState<NcmBatchItem[] | null>(null);
   const [pasted, setPasted] = useState("");
   const [contexto, setContexto] = useState("");
   const [operacao, setOperacao] = useState<Operacao>("importacao");
   const [isRunning, setIsRunning] = useState(false);
   const [progress, setProgress] = useState<{
-    loteAtual: number;
+    lotesFeitos: number;
     totalLotes: number;
     itensFeitos: number;
   } | null>(null);
@@ -1189,13 +713,38 @@ export function BatchClassifier() {
   const fileRef = useRef<HTMLInputElement>(null);
   const runFn = useServerFn(classifyNcmBatch);
   const extractPdfFn = useServerFn(extractNcmRowsFromPdfImages);
+  const locateRowsFn = useServerFn(locateProductRows);
   const saveBatchFn = useServerFn(saveNcmBatchResults);
   const [resultPage, setResultPage] = useState(1);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState<NcmBatchItem | null>(null);
   const [isSavingHistory, setIsSavingHistory] = useState(false);
   const [historySaved, setHistorySaved] = useState(false);
-  const [lotesGemini, setLotesGemini] = useState<number[]>([]);
+  const [lotesGemini, setLotesGemini] = useState<LoteGemini[]>([]);
+
+  const selectedRows = rows.filter((_, index) => !desmarcados.has(index));
+  const quantidadeInformada = (() => {
+    const value = Number(quantidadeInput);
+    return Number.isInteger(value) && value >= 1 && value <= MAX_QUANTIDADE
+      ? value
+      : null;
+  })();
+  const isBusy = isRunning || isReading;
+
+  function loadRows(next: InputRow[]) {
+    setRows(next);
+    setDesmarcados(new Set());
+    setPreviewLimit(PREVIEW_PAGE);
+    resetBatchResults();
+  }
+
+  function toggleRow(index: number) {
+    setDesmarcados((current) => {
+      const next = new Set(current);
+      if (!next.delete(index)) next.add(index);
+      return next;
+    });
+  }
 
   async function extractPdfImagesWithRetries(
     images: PdfOcrImage[],
@@ -1247,24 +796,180 @@ export function BatchClassifier() {
   ) {
     setDescKey(nextDescKey);
     setNcmKey(nextNcmKey);
-    setRows(normalizeRows(mapRawRows(sourceRows, nextDescKey, nextNcmKey)));
-    resetBatchResults();
+    loadRows(normalizeRows(mapRawRows(sourceRows, nextDescKey, nextNcmKey)));
+  }
+
+  // Leitura padrão; se não bater com a quantidade informada, tenta outras
+  // leituras do arquivo e, por último, pede à IA para localizar os produtos.
+  async function readSpreadsheet(
+    file: File,
+    quantidade: number | null,
+  ): Promise<SpreadsheetParseResult> {
+    const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+    const padrao = parseSpreadsheetWorkbook(wb);
+    if (!quantidade || padrao.rows.length === quantidade) return padrao;
+
+    const alternativa = findReadingByCount(wb, quantidade);
+    if (alternativa) return alternativa;
+
+    const planilha = describeWorkbookForAi(wb);
+    if (!planilha) return padrao;
+
+    const toastId = toast.loading(
+      "A leitura automática não bateu com a quantidade informada. Localizando os produtos com IA...",
+    );
+    try {
+      const { blocos, fonte_ia, motivo_reserva } = await locateRowsFn({
+        data: { planilha, quantidade },
+      });
+      if (fonte_ia === "gemini") {
+        toast.warning(FALLBACK_IA_TITULO, {
+          description: descricaoFallback(motivo_reserva),
+          duration: 15_000,
+        });
+      }
+      const daIa = readAiBlocks(wb, blocos);
+      const semRepetidos = removeRepeatedProducts(daIa);
+      return closestToCount(
+        padrao,
+        semRepetidos.rows.length === quantidade ? semRepetidos : daIa,
+        quantidade,
+      );
+    } catch (error) {
+      console.error(error);
+      toast.warning("Não foi possível ler a planilha com IA", {
+        description: "Mantivemos a leitura automática. Confira a lista abaixo.",
+      });
+      return padrao;
+    } finally {
+      toast.dismiss(toastId);
+    }
+  }
+
+  async function readPdfWithOcr(file: File, motivo: string) {
+    const toastId = toast.loading(motivo);
+    let usouGemini = false;
+    const motivos: (MotivoReserva | undefined)[] = [];
+    try {
+      const doc = await openPdfForOcr(file);
+      const pageCount = Math.min(doc.numPages, PDF_OCR_MAX_PAGES);
+      const extractedRows: InputRow[] = [];
+      const renderedImages: PdfOcrImage[] = [];
+
+      for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
+        toast.loading(
+          `Preparando OCR da página ${pageNumber} de ${pageCount}...`,
+          { id: toastId },
+        );
+        const images = await renderPdfPageForOcr(doc, pageNumber);
+        renderedImages.push(...images);
+
+        toast.loading(
+          `Extraindo itens da página ${pageNumber} de ${pageCount}...`,
+          { id: toastId },
+        );
+        const extracted = await extractPdfImagesWithRetries(images, "page");
+        if (extracted.fonte_ia === "gemini") {
+          usouGemini = true;
+          motivos.push(extracted.motivo_reserva);
+        }
+        extractedRows.push(...normalizeRows(extracted.itens));
+
+        toast.loading(
+          `${extractedRows.length} item(ns) encontrados até agora...`,
+          { id: toastId },
+        );
+      }
+
+      if (!extractedRows.length && renderedImages.length > 1) {
+        toast.loading("Tentando OCR com o documento completo...", {
+          id: toastId,
+        });
+        const extracted = await extractPdfImagesWithRetries(
+          renderedImages,
+          "document",
+        );
+        if (extracted.fonte_ia === "gemini") {
+          usouGemini = true;
+          motivos.push(extracted.motivo_reserva);
+        }
+        extractedRows.push(...normalizeRows(extracted.itens));
+      }
+
+      if (doc.numPages > PDF_OCR_MAX_PAGES) {
+        toast.warning(
+          `OCR aplicado nas primeiras ${PDF_OCR_MAX_PAGES} páginas`,
+          {
+            description: `O PDF tem ${doc.numPages} páginas. Divida o arquivo se houver itens nas páginas restantes.`,
+          },
+        );
+      }
+      return { extractedRows, usouGemini, motivos };
+    } finally {
+      toast.dismiss(toastId);
+    }
+  }
+
+  async function readPdf(file: File, quantidade: number | null) {
+    const doTexto = textToRows(await parsePdf(file));
+    if (
+      doTexto.length &&
+      (!quantidade || doTexto.length === quantidade)
+    ) {
+      return { rows: doTexto, usedOcr: false, usouGemini: false, motivos: [] };
+    }
+
+    try {
+      const { extractedRows, usouGemini, motivos } = await readPdfWithOcr(
+        file,
+        doTexto.length
+          ? "A leitura do texto não bateu com a quantidade informada. Lendo as páginas com IA..."
+          : "PDF sem texto detectado. Aplicando OCR nas páginas...",
+      );
+      const semRepetidos = dedupeRows(extractedRows);
+      // Linhas repetidas só ficam se forem elas que fecham a quantidade.
+      const doOcr =
+        extractedRows.length === quantidade ? extractedRows : semRepetidos;
+      const escolhida = quantidade
+        ? closestToCount({ rows: doTexto }, { rows: doOcr }, quantidade).rows
+        : doOcr;
+      const usedOcr = escolhida === doOcr;
+      return { rows: escolhida, usedOcr, usouGemini: usedOcr && usouGemini, motivos };
+    } catch (error) {
+      if (!doTexto.length) throw error;
+      console.error(error);
+      toast.warning("Não foi possível ler o PDF com IA", {
+        description: "Mantivemos a leitura do texto. Confira a lista abaixo.",
+      });
+      return { rows: doTexto, usedOcr: false, usouGemini: false, motivos: [] };
+    }
   }
 
   async function handleFile(file: File) {
+    const quantidade = quantidadeInformada;
+    const name = file.name.toLowerCase();
+    const isSpreadsheet = /\.(xlsx|xls|csv)$/.test(name);
+    if (!isSpreadsheet && !name.endsWith(".pdf")) {
+      toast.error("Formato não suportado. Use .xlsx, .csv ou .pdf");
+      return;
+    }
+
+    // Guardado mesmo se nada for lido, para reler com a quantidade informada.
+    setArquivo(file);
+    loadRows([]);
+    resetColumnMapping();
+    setIsReading(true);
     try {
-      const name = file.name.toLowerCase();
-      if (
-        name.endsWith(".xlsx") ||
-        name.endsWith(".xls") ||
-        name.endsWith(".csv")
-      ) {
-        const buf = await file.arrayBuffer();
-        const wb = XLSX.read(buf, { type: "array" });
-        const parsed = parseSpreadsheetWorkbook(wb);
-        if (!parsed.rawRows.length || !parsed.rows.length) {
+      if (isSpreadsheet) {
+        const parsed = await readSpreadsheet(file, quantidade);
+        if (!parsed.rows.length) {
           toast.error(
             "Nenhuma aba com lista de produtos foi encontrada no arquivo",
+            {
+              description: quantidade
+                ? undefined
+                : "Informe quantas linhas de produto ele tem e clique em Reler arquivo.",
+            },
           );
           return;
         }
@@ -1272,114 +977,44 @@ export function BatchClassifier() {
         setColumns(parsed.columns);
         setDescKey(parsed.descKey);
         setNcmKey(parsed.ncmKey);
-        setRows(parsed.rows);
-        resetBatchResults();
+        loadRows(parsed.rows);
         toast.success(
           `${parsed.rows.length} itens lidos de ${parsed.includedSheets.length} aba(s)`,
           {
             description: `Abas usadas: ${parsed.includedSheets.join(", ")}${
               parsed.skippedSheets.length
-                ? ` · Abas duplicadas ignoradas: ${parsed.skippedSheets.join(", ")}`
+                ? ` · Outras abas com produtos, não usadas: ${parsed.skippedSheets.join(", ")}`
                 : ""
             }`,
           },
         );
         return;
       }
-      if (name.endsWith(".pdf")) {
-        const text = await parsePdf(file);
-        let parsed = textToRows(text);
-        let usedOcr = false;
-        let ocrUsouGemini = false;
 
-        if (!parsed.length) {
-          const toastId = toast.loading(
-            "PDF sem texto detectado. Aplicando OCR nas páginas...",
-          );
-          try {
-            const doc = await openPdfForOcr(file);
-            const pageCount = Math.min(doc.numPages, PDF_OCR_MAX_PAGES);
-            const extractedRows: InputRow[] = [];
-            const renderedImages: PdfOcrImage[] = [];
-
-            for (let pageNumber = 1; pageNumber <= pageCount; pageNumber++) {
-              toast.loading(
-                `Preparando OCR da página ${pageNumber} de ${pageCount}...`,
-                { id: toastId },
-              );
-              const images = await renderPdfPageForOcr(doc, pageNumber);
-              renderedImages.push(...images);
-
-              toast.loading(
-                `Extraindo itens da página ${pageNumber} de ${pageCount}...`,
-                { id: toastId },
-              );
-              const extracted = await extractPdfImagesWithRetries(
-                images,
-                "page",
-              );
-              if (extracted.fonte_ia === "gemini") ocrUsouGemini = true;
-              extractedRows.push(...normalizeRows(extracted.itens));
-
-              toast.loading(
-                `${extractedRows.length} item(ns) encontrados até agora...`,
-                { id: toastId },
-              );
-            }
-
-            if (!extractedRows.length && renderedImages.length > 1) {
-              toast.loading("Tentando OCR com o documento completo...", {
-                id: toastId,
-              });
-              const extracted = await extractPdfImagesWithRetries(
-                renderedImages,
-                "document",
-              );
-              if (extracted.fonte_ia === "gemini") ocrUsouGemini = true;
-              extractedRows.push(...normalizeRows(extracted.itens));
-            }
-
-            parsed = dedupeRows(extractedRows);
-            usedOcr = true;
-            toast.dismiss(toastId);
-
-            if (doc.numPages > PDF_OCR_MAX_PAGES) {
-              toast.warning(
-                `OCR aplicado nas primeiras ${PDF_OCR_MAX_PAGES} páginas`,
-                {
-                  description: `O PDF tem ${doc.numPages} páginas. Divida o arquivo se houver itens nas páginas restantes.`,
-                },
-              );
-            }
-          } catch (error) {
-            toast.dismiss(toastId);
-            throw error;
-          }
-        }
-
-        if (!parsed.length) {
-          toast.error("Nenhuma descrição válida encontrada no arquivo");
-          return;
-        }
-        resetColumnMapping();
-        setRows(parsed);
-        resetBatchResults();
-        toast.success(
-          `${parsed.length} itens lidos do arquivo${usedOcr ? " via OCR" : ""}`,
-        );
-        if (ocrUsouGemini) {
-          toast.warning(`OCR: ${FALLBACK_IA_TITULO}`, {
-            description: `${FALLBACK_IA_DESCRICAO} Confira se todos os itens do PDF foram lidos corretamente.`,
-            duration: 15_000,
-          });
-        }
+      const { rows: parsed, usedOcr, usouGemini, motivos } = await readPdf(
+        file,
+        quantidade,
+      );
+      if (!parsed.length) {
+        toast.error("Nenhuma descrição válida encontrada no arquivo");
         return;
       }
-      toast.error("Formato não suportado. Use .xlsx, .csv ou .pdf");
+      loadRows(parsed);
+      toast.success(
+        `${parsed.length} itens lidos do arquivo${usedOcr ? " via OCR" : ""}`,
+      );
+      if (usouGemini) {
+        toast.warning(`OCR: ${FALLBACK_IA_TITULO}`, {
+          description: `${descricaoFallback(...motivos)} Confira se todos os itens do PDF foram lidos corretamente.`,
+          duration: 15_000,
+        });
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : "Erro desconhecido";
       toast.error("Falha ao ler o arquivo", { description: message });
       console.error(e);
+    } finally {
+      setIsReading(false);
     }
   }
 
@@ -1387,15 +1022,15 @@ export function BatchClassifier() {
     const parsed = textToRows(pasted);
     if (!parsed.length) return toast.error("Nada para importar");
     resetColumnMapping();
-    setRows(parsed);
-    resetBatchResults();
+    setArquivo(null);
+    loadRows(parsed);
     toast.success(`${parsed.length} itens carregados`);
   }
 
   async function runAll() {
-    if (!rows.length || isRunning) return;
+    if (!selectedRows.length || isBusy) return;
 
-    const lotes = chunk(normalizeRows(rows), MAX_BATCH);
+    const lotes = chunk(normalizeRows(selectedRows), MAX_BATCH);
     setResults([]);
     setResultPage(1);
     setEditingIndex(null);
@@ -1403,64 +1038,79 @@ export function BatchClassifier() {
     setHistorySaved(false);
     setLotesGemini([]);
     setIsRunning(true);
-    setProgress({ loteAtual: 0, totalLotes: lotes.length, itensFeitos: 0 });
+    setProgress({ lotesFeitos: 0, totalLotes: lotes.length, itensFeitos: 0 });
 
-    const acumulado: NcmBatchItem[] = [];
-    const lotesComGemini: number[] = [];
+    // Guardado por lote: com lotes simultâneos, um posterior pode terminar
+    // antes, e a ordem dos itens precisa ser mantida.
+    const porLote: NcmBatchItem[][] = lotes.map(() => []);
+    const lotesComGemini: LoteGemini[] = [];
+    const falhas: { lote: number; mensagem: string }[] = [];
+    let proximoLote = 0;
+    let lotesFeitos = 0;
 
-    for (let i = 0; i < lotes.length; i++) {
-      setProgress({
-        loteAtual: i + 1,
-        totalLotes: lotes.length,
-        itensFeitos: acumulado.length,
-      });
-
-      let lastMessage = "Erro desconhecido";
-      let sucesso = false;
-
+    async function classificarLote(i: number) {
       // Sobrecarga/timeout da IA (504 etc.) costuma ser transitório —
       // tenta o mesmo lote de novo antes de desistir e abandonar o
-      // progresso já feito nos lotes anteriores.
-      for (let tentativa = 0; tentativa <= MAX_LOTE_RETRIES; tentativa++) {
+      // progresso já feito nos outros lotes.
+      for (let tentativa = 0; ; tentativa++) {
         try {
           const resultado = await runFn({
-            data: {
-              itens: lotes[i],
-              operacao,
-              contexto,
-            },
+            data: { itens: lotes[i], operacao, contexto },
           });
-          acumulado.push(...resultado.resultados);
+          porLote[i] = resultado.resultados;
+          lotesFeitos += 1;
           if (resultado.fonte_ia === "gemini") {
-            lotesComGemini.push(i + 1);
+            lotesComGemini.push({
+              lote: i + 1,
+              motivo: resultado.motivo_reserva,
+            });
+            lotesComGemini.sort((a, b) => a.lote - b.lote);
             setLotesGemini([...lotesComGemini]);
           }
-          setResults([...acumulado]);
-          setResultPage(i + 1);
-          sucesso = true;
-          break;
+          const prontos = porLote.flat();
+          setResults(prontos);
+          setResultPage(Math.max(1, Math.ceil(prontos.length / MAX_BATCH)));
+          setProgress({
+            lotesFeitos,
+            totalLotes: lotes.length,
+            itensFeitos: prontos.length,
+          });
+          return;
         } catch (error) {
-          lastMessage =
+          const mensagem =
             error instanceof Error ? error.message : "Erro desconhecido";
-          const podeTentarDeNovo =
-            tentativa < MAX_LOTE_RETRIES &&
-            lastMessage.includes(RETRYABLE_ERROR_HINT);
-          if (!podeTentarDeNovo) break;
+          if (
+            tentativa >= MAX_LOTE_RETRIES ||
+            !mensagem.includes(RETRYABLE_ERROR_HINT)
+          ) {
+            falhas.push({ lote: i + 1, mensagem });
+            return;
+          }
           await sleep(RETRY_DELAY_MS);
         }
       }
+    }
 
-      if (!sucesso) {
-        toast.error(
-          lotes.length > 1
-            ? `Falha no lote ${i + 1} de ${lotes.length} — ${acumulado.length} itens já classificados foram mantidos.`
-            : "Não foi possível classificar.",
-          { description: lastMessage },
-        );
-        setIsRunning(false);
-        setProgress(null);
-        return;
+    // Depois de uma falha nenhum lote novo começa, mas o que já está em
+    // andamento termina e é aproveitado.
+    async function processarFila() {
+      while (proximoLote < lotes.length && !falhas.length) {
+        await classificarLote(proximoLote++);
       }
+    }
+    await Promise.all(Array.from({ length: LOTES_SIMULTANEOS }, processarFila));
+
+    const acumulado = porLote.flat();
+    if (falhas.length) {
+      toast.error(
+        lotes.length > 1
+          ? `Falha no(s) lote(s) ${falhas.map((f) => f.lote).join(", ")} de ${lotes.length} — ${acumulado.length} itens já classificados foram mantidos.`
+          : "Não foi possível classificar.",
+        { description: falhas[0].mensagem },
+      );
+      setIsRunning(false);
+      setProgress(null);
+      return;
     }
 
     setIsRunning(false);
@@ -1471,7 +1121,7 @@ export function BatchClassifier() {
     );
     if (lotesComGemini.length) {
       toast.warning(FALLBACK_IA_TITULO, {
-        description: `${FALLBACK_IA_DESCRICAO} Lote(s): ${lotesComGemini.join(", ")}.`,
+        description: `${descricaoFallback(...lotesComGemini.map((l) => l.motivo))} Lote(s): ${lotesComGemini.map((l) => l.lote).join(", ")}.`,
         duration: 15_000,
       });
     }
@@ -1670,8 +1320,10 @@ export function BatchClassifier() {
             size="sm"
             variant="outline"
             onClick={() => fileRef.current?.click()}
+            disabled={isBusy}
           >
-            Selecionar arquivo
+            {isReading && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
+            {isReading ? "Lendo arquivo..." : "Selecionar arquivo"}
           </Button>
         </div>
 
@@ -1693,11 +1345,48 @@ export function BatchClassifier() {
             size="sm"
             variant="outline"
             onClick={loadPasted}
-            disabled={!pasted.trim()}
+            disabled={!pasted.trim() || isBusy}
           >
             Carregar lista
           </Button>
         </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <label htmlFor="quantidade-linhas" className="text-sm font-medium">
+          Quantas linhas de produto há no arquivo? (opcional)
+        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            id="quantidade-linhas"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={MAX_QUANTIDADE}
+            step={1}
+            value={quantidadeInput}
+            onChange={(e) => setQuantidadeInput(e.target.value)}
+            placeholder="Ex.: 12"
+            className="h-9 w-32"
+            disabled={isBusy}
+          />
+          {arquivo && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => handleFile(arquivo)}
+              disabled={isBusy || !quantidadeInformada}
+            >
+              Reler arquivo
+            </Button>
+          )}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {arquivo ? `Arquivo atual: ${arquivo.name}. ` : ""}
+          Usamos esse número para conferir a leitura. Se não bater, tentamos ler
+          o arquivo de outra forma, inclusive com IA.
+        </p>
       </div>
 
       <div className="grid gap-4 md:grid-cols-[auto_1fr] md:items-start">
@@ -1791,20 +1480,97 @@ export function BatchClassifier() {
       )}
 
       {rows.length > 0 && (
+        <div className="space-y-2">
+          {arquivo &&
+            quantidadeInformada &&
+            quantidadeInformada !== selectedRows.length && (
+              <div className="flex gap-3 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
+                <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
+                <div>
+                  Você informou <strong>{quantidadeInformada}</strong> linha(s)
+                  de produto e há <strong>{selectedRows.length}</strong>{" "}
+                  selecionada(s).{" "}
+                  {selectedRows.length > quantidadeInformada
+                    ? "Clique em Reler arquivo para tentar outra leitura ou desmarque abaixo o que não for produto."
+                    : "Clique em Reler arquivo para tentar outra leitura ou confira se falta algum produto."}
+                </div>
+              </div>
+            )}
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-medium">
+              Confira os itens lidos antes de classificar
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={isBusy}
+              onClick={() =>
+                setDesmarcados(
+                  desmarcados.size ? new Set() : new Set(rows.keys()),
+                )
+              }
+            >
+              {desmarcados.size ? "Marcar todos" : "Desmarcar todos"}
+            </Button>
+          </div>
+          <div className="max-h-72 overflow-y-auto border rounded-md divide-y">
+            {rows.slice(0, previewLimit).map((row, index) => (
+              <label
+                key={index}
+                className={`flex items-start gap-3 p-2 text-xs cursor-pointer hover:bg-muted/30 ${desmarcados.has(index) ? "opacity-50 line-through" : ""}`}
+              >
+                <Checkbox
+                  checked={!desmarcados.has(index)}
+                  onCheckedChange={() => toggleRow(index)}
+                  disabled={isBusy}
+                />
+                <span className="w-8 shrink-0 text-right text-muted-foreground">
+                  {index + 1}
+                </span>
+                <span className="min-w-0 flex-1 break-words">
+                  {row.descricao}
+                </span>
+                <span className="shrink-0 font-mono text-muted-foreground">
+                  {row.ncm_informado || "sem NCM"}
+                </span>
+              </label>
+            ))}
+            {rows.length > previewLimit && (
+              <div className="p-2 text-center">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setPreviewLimit((limit) => limit + PREVIEW_PAGE)
+                  }
+                >
+                  Mostrar mais ({rows.length - previewLimit} restantes)
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {rows.length > 0 && (
         <div className="flex items-center justify-between border rounded-md p-3 bg-secondary/30">
           <div className="text-sm">
-            <span className="font-medium">{rows.length}</span> itens prontos
+            <span className="font-medium">{selectedRows.length}</span> itens
+            prontos
             para classificar
-            {rows.length > MAX_BATCH && (
+            {selectedRows.length > MAX_BATCH && (
               <span className="text-muted-foreground ml-2">
-                (processado em {Math.ceil(rows.length / MAX_BATCH)} lotes de até{" "}
+                (processado em {Math.ceil(selectedRows.length / MAX_BATCH)} lotes de até{" "}
                 {MAX_BATCH})
               </span>
             )}
             {progress && (
               <div className="text-xs text-muted-foreground mt-1">
-                Lote {progress.loteAtual} de {progress.totalLotes} —{" "}
-                {progress.itensFeitos} de {rows.length} itens classificados
+                {progress.lotesFeitos} de {progress.totalLotes} lote(s)
+                concluído(s) —{" "}
+                {progress.itensFeitos} de {selectedRows.length} itens classificados
               </div>
             )}
           </div>
@@ -1814,11 +1580,12 @@ export function BatchClassifier() {
               size="sm"
               variant="ghost"
               onClick={() => {
-                setRows([]);
-                resetBatchResults();
+                loadRows([]);
                 resetColumnMapping();
+                setArquivo(null);
+                setQuantidadeInput("");
               }}
-              disabled={isRunning}
+              disabled={isBusy}
             >
               <Trash2 className="h-4 w-4 mr-1" /> Limpar lote
             </Button>
@@ -1826,12 +1593,12 @@ export function BatchClassifier() {
               type="button"
               size="sm"
               onClick={runAll}
-              disabled={isRunning}
+              disabled={isBusy || !selectedRows.length}
             >
               {isRunning ? (
                 <Loader2 className="h-4 w-4 mr-1 animate-spin" />
               ) : null}
-              Classificar {rows.length}
+              Classificar {selectedRows.length}
             </Button>
           </div>
         </div>
@@ -1845,8 +1612,9 @@ export function BatchClassifier() {
               <div>
                 <div className="font-semibold">{FALLBACK_IA_TITULO}</div>
                 <div className="text-muted-foreground">
-                  {FALLBACK_IA_DESCRICAO} Lote(s) afetado(s):{" "}
-                  {lotesGemini.join(", ")}.
+                  {descricaoFallback(...lotesGemini.map((l) => l.motivo))}{" "}
+                  Lote(s) afetado(s):{" "}
+                  {lotesGemini.map((l) => l.lote).join(", ")}.
                 </div>
               </div>
             </div>
@@ -1947,6 +1715,14 @@ export function BatchClassifier() {
                               className="ml-1 text-[10px]"
                             >
                               ignorado
+                            </Badge>
+                          ) : r.ncm_sugerido === "n/a" ? (
+                            <Badge
+                              variant="destructive"
+                              className="ml-1 text-[10px]"
+                            >
+                              <AlertTriangle className="h-3 w-3 mr-0.5" />{" "}
+                              classificar manualmente
                             </Badge>
                           ) : r.divergencia ? (
                             <Badge

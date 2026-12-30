@@ -24,7 +24,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
-import { FALLBACK_IA_DESCRICAO, FALLBACK_IA_TITULO } from "@/lib/ia-fallback";
+import { FALLBACK_IA_TITULO, descricaoFallback } from "@/lib/ia-fallback";
 import {
   Modal,
   ModalOverlay,
@@ -267,7 +267,7 @@ export function NcmClassifier() {
       console.log("sucesso1111:", data);
       if (data.fonte_ia === "gemini") {
         toast.warning(FALLBACK_IA_TITULO, {
-          description: FALLBACK_IA_DESCRICAO,
+          description: descricaoFallback(data.motivo_reserva),
           duration: 15_000,
         });
       }
@@ -692,7 +692,7 @@ export function NcmClassifier() {
                 <div>
                   <h3 className="font-semibold">{FALLBACK_IA_TITULO}</h3>
                   <p className="text-sm text-muted-foreground">
-                    {FALLBACK_IA_DESCRICAO}
+                    {descricaoFallback(result.motivo_reserva)}
                   </p>
                 </div>
               </div>
@@ -770,6 +770,24 @@ export function NcmClassifier() {
                       <li key={i}>• {a}</li>
                     ))}
                   </ul>
+                </div>
+              </div>
+            </Card>
+          )}
+
+          {result.classifications.length === 0 && (
+            <Card className="p-5 border-l-4 border-l-destructive bg-destructive/5">
+              <div className="flex gap-3">
+                <AlertTriangle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="font-semibold mb-1">
+                    Nenhuma NCM válida encontrada
+                  </h3>
+                  <p className="text-sm text-foreground/80">
+                    Os códigos sugeridos pela IA não existem na TEC vigente.
+                    Detalhe melhor o produto e tente novamente, ou classifique
+                    manualmente.
+                  </p>
                 </div>
               </div>
             </Card>

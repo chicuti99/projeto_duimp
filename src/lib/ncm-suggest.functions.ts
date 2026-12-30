@@ -1,14 +1,22 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { generateStructured, llmFailureKind } from "@/lib/llm";
+import {
+  generateStructured,
+  llmFailureKind,
+  type LlmResult,
+} from "@/lib/llm";
+import {
+  descricaoOficial,
+  formatNcm,
+  limitarConfianca,
+  validarNcms,
+} from "@/lib/ncm-validacao.server";
 
 // Sugestão rápida de NCM a partir só do nome do produto, para o botão
-// "Buscar NCM" da tela de Simulação de Custos. Depois de setar o NCM
-// sugerido no formulário, o efeito existente de lookupNcmTributos já
-// confere o código contra a tabela ncm_tributos (mostra "encontrado"/
-// "não encontrado na tabela"), então essa função só precisa devolver a
-// sugestão — a confirmação contra a tabela acontece no client.
+// "Buscar NCM" da tela de Simulação de Custos. Só devolve códigos que existem
+// em ncm_tributos; os tributos são preenchidos depois, no client, pelo efeito
+// de lookupNcmTributos.
 const InputSchema = z.object({
   nomeProduto: z.string().min(2).max(300),
 });
@@ -43,8 +51,9 @@ export const suggestNcmByProductName = createServerFn({ method: "POST" })
 
     const userPrompt = `Nome do produto: "${data.nomeProduto}"\n\nRetorne o NCM mais provável, a descrição oficial curta desse NCM e o nível de confiança.`;
 
+    let result: LlmResult<NcmSuggestResult>;
     try {
-      const { data: parsed, provider } = await generateStructured({
+      result = await generateStructured({
         schemaName: "ncm_sugestao",
         system: systemPrompt,
         content: [{ type: "text", text: userPrompt }],
@@ -52,8 +61,6 @@ export const suggestNcmByProductName = createServerFn({ method: "POST" })
         parse: (raw) => ResultSchema.parse(raw),
         timeoutMs: 20_000,
       });
-
-      return { ...parsed, fonte_ia: provider };
     } catch (error) {
       const kind = llmFailureKind(error);
       if (kind === "rate_limit") {
@@ -70,4 +77,32 @@ export const suggestNcmByProductName = createServerFn({ method: "POST" })
         `Não foi possível sugerir o NCM: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+
+    const { data: parsed, provider, motivoReserva } = result;
+    const [validado] = await validarNcms(
+      [
+        {
+          ncm: parsed.ncm,
+          produto: `Produto: ${data.nomeProduto}\nDescrição pretendida: ${parsed.descricao}`,
+        },
+      ],
+      20_000,
+    );
+    if (validado.status === "nao_encontrada") {
+      throw new Error(validado.aviso);
+    }
+
+    const corrigida = validado.status === "corrigida";
+    return {
+      ncm: formatNcm(validado.tributo.ncm),
+      descricao: descricaoOficial(
+        validado.tributo,
+        corrigida ? validado.descricao : parsed.descricao,
+      ),
+      confianca: corrigida
+        ? limitarConfianca(parsed.confianca)
+        : parsed.confianca,
+      fonte_ia: provider,
+      motivo_reserva: motivoReserva,
+    };
   });

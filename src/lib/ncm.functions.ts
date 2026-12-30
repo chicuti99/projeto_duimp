@@ -6,8 +6,16 @@ import {
   generateStructured,
   llmFailureKind,
   type LlmPart,
-  type LlmProvider,
+  type LlmResult,
 } from "@/lib/llm";
+import {
+  descricaoOficial,
+  formatAliquota,
+  formatNcm,
+  formatPisCofins,
+  limitarConfianca,
+  validarNcms,
+} from "@/lib/ncm-validacao.server";
 import ws from "ws";
 
 const supabase = createClient(
@@ -32,8 +40,9 @@ const SUPPORTED_ATTACHMENT_MIME_TYPES = [
   "image/webp",
 ] as const;
 
-const IA_TEXT_TIMEOUT_MS = 45_000;
+const IA_TEXT_TIMEOUT_MS = 120_000;
 const IA_ATTACHMENT_TIMEOUT_MS = 120_000;
+const IA_FALLBACK_TIMEOUT_MS = 90_000;
 
 const AttachmentSchema = z.object({
   name: z.string().min(1).max(160),
@@ -127,6 +136,8 @@ const InputSchema = z.object({
   anexos: z.array(AttachmentSchema).max(2).optional().default([]),
 });
 
+// Listas longas demais são cortadas, não rejeitadas: o GPT não tem como
+// garantir o tamanho, e rejeitar jogava fora a resposta e acionava o Gemini.
 const ResultSchema = z.object({
   natureza_funcional: z
     .string()
@@ -143,13 +154,13 @@ const ResultSchema = z.object({
     ),
   perguntas_obrigatorias: z
     .array(z.string())
-    .max(8)
+    .transform((itens) => itens.slice(0, 8))
     .describe(
       "Perguntas técnicas que o usuário DEVE responder antes de operar com este NCM (vazio se dados completos)",
     ),
   falsos_cognatos_alertados: z
     .array(z.string())
-    .max(6)
+    .transform((itens) => itens.slice(0, 6))
     .describe(
       "Palavras do produto que podem induzir a NCM errada e por quê (ex: 'respiratório ≠ terapêutico')",
     ),
@@ -204,7 +215,7 @@ const ResultSchema = z.object({
       }),
     )
     .min(1)
-    .max(4),
+    .transform((itens) => itens.slice(0, 4)),
   sugestoes_pesquisa: z
     .array(z.string())
     .describe("Termos sugeridos para refinar a busca"),
@@ -290,6 +301,70 @@ const responseJsonSchema = {
   ],
   additionalProperties: false,
 };
+
+async function aplicarNcmsOficiais(
+  data: NcmInput,
+  parsed: NcmResult,
+): Promise<NcmResult> {
+  const { finalidade, principio_funcional, composicao_material } =
+    data.atributos;
+  const validados = await validarNcms(
+    parsed.classifications.map((c) => ({
+      ncm: c.ncm,
+      produto: [
+        `Produto: ${data.query}`,
+        `Natureza funcional: ${parsed.natureza_funcional}`,
+        finalidade && `Finalidade: ${finalidade}`,
+        principio_funcional && `Princípio funcional: ${principio_funcional}`,
+        composicao_material && `Composição: ${composicao_material}`,
+        `Descrição pretendida: ${c.descricao}`,
+        `Características: ${c.descricao_duimp}`,
+        `Justificativa anterior: ${c.justificativa}`,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    })),
+  );
+
+  const classifications: NcmResult["classifications"] = [];
+  const avisos: string[] = [];
+  const vistos = new Set<string>();
+
+  parsed.classifications.forEach((c, index) => {
+    const validado = validados[index];
+    if (validado.status !== "valida") avisos.push(validado.aviso);
+    if (validado.status === "nao_encontrada") return;
+
+    const { tributo } = validado;
+    // A correção pode cair num código que já estava entre as sugestões.
+    if (vistos.has(tributo.ncm)) return;
+    vistos.add(tributo.ncm);
+
+    const corrigida = validado.status === "corrigida";
+    classifications.push({
+      ...c,
+      ...(corrigida && {
+        confianca: limitarConfianca(c.confianca),
+        justificativa: validado.justificativa,
+        justificativa_auditavel: validado.justificativa,
+      }),
+      ncm: formatNcm(tributo.ncm),
+      descricao: descricaoOficial(
+        tributo,
+        corrigida ? validado.descricao : c.descricao,
+      ),
+      ii_aliquota: formatAliquota(tributo.aliquota_ii),
+      ipi_aliquota: formatAliquota(tributo.aliquota_ipi, "NT"),
+      pis_cofins: formatPisCofins(tributo),
+    });
+  });
+
+  return {
+    ...parsed,
+    classifications,
+    alertas: [...avisos, ...parsed.alertas],
+  };
+}
 
 async function saveNcmClassification(data: NcmInput, parsed: NcmResult) {
   const { data: searchRow, error: searchError } = await supabase
@@ -484,7 +559,7 @@ Gere sempre a estrutura de chaves acima para cada item de classificação. Nunca
       ]),
     ];
 
-    let result: { data: NcmResult; provider: LlmProvider };
+    let result: LlmResult<NcmResult>;
     try {
       result = await generateStructured({
         schemaName: "ncm_classificacao",
@@ -493,6 +568,9 @@ Gere sempre a estrutura de chaves acima para cada item de classificação. Nunca
         jsonSchema: responseJsonSchema,
         parse: (raw) => ResultSchema.parse(raw),
         timeoutMs,
+        fallbackTimeoutMs: data.anexos.length
+          ? IA_ATTACHMENT_TIMEOUT_MS
+          : IA_FALLBACK_TIMEOUT_MS,
         thinking: true,
       });
     } catch (error) {
@@ -514,6 +592,11 @@ Gere sempre a estrutura de chaves acima para cada item de classificação. Nunca
       );
     }
 
-    await saveNcmClassification(data, result.data);
-    return { ...result.data, fonte_ia: result.provider };
+    const validado = await aplicarNcmsOficiais(data, result.data);
+    await saveNcmClassification(data, validado);
+    return {
+      ...validado,
+      fonte_ia: result.provider,
+      motivo_reserva: result.motivoReserva,
+    };
   });

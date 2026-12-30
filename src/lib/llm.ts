@@ -1,5 +1,6 @@
 import OpenAI from "openai";
 import { GoogleGenAI, type Part } from "@google/genai";
+import type { MotivoReserva } from "@/lib/ia-fallback";
 
 const OPENAI_DEFAULT_MODEL = "gpt-5-mini";
 const OPENAI_DEFAULT_REASONING_EFFORT = "low";
@@ -20,6 +21,8 @@ type GenerateStructuredOptions<T> = {
   jsonSchema: Record<string, unknown>;
   parse: (raw: unknown) => T;
   timeoutMs: number;
+  // Tempo do Gemini quando ele entra como reserva; padrão: timeoutMs.
+  fallbackTimeoutMs?: number;
   thinking?: boolean;
 };
 
@@ -45,6 +48,21 @@ function failureKind(error: unknown): FailureKind {
     return "unavailable";
   }
   return "other";
+}
+
+// Por que o GPT falhou, para o aviso mostrado ao usuário.
+export function motivoDaReserva(error: unknown): MotivoReserva {
+  const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
+  const message = `${String(code ?? "")} ${errorMessage(error)}`;
+
+  // Falta de crédito também chega como 429, então vem antes do limite.
+  if (/insufficient_quota|billing|exceeded your current quota/i.test(message))
+    return "sem_credito";
+  if (status === 401 || /OPENAI_API_KEY não configurada/.test(message))
+    return "chave";
+  if (status === 429) return "limite";
+  if (/timeout|timed out|aborted/i.test(message)) return "tempo";
+  return "outro";
 }
 
 export class LlmError extends Error {
@@ -202,11 +220,18 @@ function describeAttachments(content: LlmPart[]) {
   return `${files.length} anexo(s): ${sizes.join(", ")}`;
 }
 
+export type LlmResult<T> = {
+  data: T;
+  provider: LlmProvider;
+  // Só vem preenchido quando o provider é o Gemini.
+  motivoReserva?: MotivoReserva;
+};
+
 // GPT é o provedor principal; o Gemini só entra se o GPT falhar por
 // qualquer motivo (chave ausente, erro HTTP, timeout, JSON inválido).
 export async function generateStructured<T>(
   opts: GenerateStructuredOptions<T>,
-): Promise<{ data: T; provider: LlmProvider }> {
+): Promise<LlmResult<T>> {
   const tag = `[llm][${opts.schemaName}]`;
   const startedAt = Date.now();
   console.info(
@@ -223,11 +248,18 @@ export async function generateStructured<T>(
     );
     const geminiStartedAt = Date.now();
     try {
-      const data = await generateWithGemini(opts);
+      const data = await generateWithGemini({
+        ...opts,
+        timeoutMs: opts.fallbackTimeoutMs ?? opts.timeoutMs,
+      });
       console.info(
         `${tag} concluído pelo Gemini em ${elapsed(geminiStartedAt)} (total ${elapsed(startedAt)})`,
       );
-      return { data, provider: "gemini" };
+      return {
+        data,
+        provider: "gemini",
+        motivoReserva: motivoDaReserva(gptError),
+      };
     } catch (geminiError) {
       console.error(
         `${tag} Gemini também falhou após ${elapsed(geminiStartedAt)} (total ${elapsed(startedAt)}): ${errorMessage(geminiError)}`,

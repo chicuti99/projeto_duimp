@@ -16,6 +16,7 @@ import {
   limitarConfianca,
   validarNcms,
 } from "@/lib/ncm-validacao.server";
+import { salvarAnexos } from "@/lib/arquivos.server";
 import ws from "ws";
 
 const supabase = createClient(
@@ -366,7 +367,14 @@ async function aplicarNcmsOficiais(
   };
 }
 
-async function saveNcmClassification(data: NcmInput, parsed: NcmResult) {
+/** Devolve os nomes dos anexos que não puderam ser guardados. */
+async function saveNcmClassification(
+  data: NcmInput,
+  parsed: NcmResult,
+): Promise<string[]> {
+  const anexos = await salvarAnexos(data.anexos);
+  const naoGuardados = anexos.filter((a) => !a.path).map((a) => a.name);
+
   const { data: searchRow, error: searchError } = await supabase
     .from("ncm_searches")
     .insert({
@@ -375,10 +383,7 @@ async function saveNcmClassification(data: NcmInput, parsed: NcmResult) {
       natureza: data.natureza,
       atributos: {
         ...(data.atributos ?? {}),
-        anexos: data.anexos.map((anexo) => ({
-          name: anexo.name,
-          mimeType: anexo.mimeType,
-        })),
+        anexos,
       },
     })
     .select("id")
@@ -386,10 +391,10 @@ async function saveNcmClassification(data: NcmInput, parsed: NcmResult) {
 
   if (searchError) {
     console.error("Erro ao salvar pesquisa:", searchError);
-    return;
+    return anexos.map((a) => a.name);
   }
 
-  if (!searchRow?.id) return;
+  if (!searchRow?.id) return anexos.map((a) => a.name);
 
   const { error: resultError } = await supabase.from("ncm_results").insert({
     search_id: searchRow.id,
@@ -407,6 +412,7 @@ async function saveNcmClassification(data: NcmInput, parsed: NcmResult) {
   if (resultError) {
     console.error("Erro ao salvar resultado:", resultError);
   }
+  return naoGuardados;
 }
 
 export const classifyNcm = createServerFn({ method: "POST" })
@@ -593,10 +599,11 @@ Gere sempre a estrutura de chaves acima para cada item de classificação. Nunca
     }
 
     const validado = await aplicarNcmsOficiais(data, result.data);
-    await saveNcmClassification(data, validado);
+    const anexosNaoGuardados = await saveNcmClassification(data, validado);
     return {
       ...validado,
       fonte_ia: result.provider,
       motivo_reserva: result.motivoReserva,
+      anexos_nao_guardados: anexosNaoGuardados,
     };
   });

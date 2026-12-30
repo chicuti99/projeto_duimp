@@ -115,6 +115,14 @@ const SaveBatchInputSchema = z.object({
     .optional()
     .default(""),
   total_itens_lote: z.number().int().min(1).optional(),
+  // Já enviado ao Storage pelo navegador (ver criarEnvioArquivo).
+  arquivo: z
+    .object({
+      name: z.string().min(1).max(255),
+      mimeType: z.string().max(120),
+      path: z.string().regex(/^lote\/\d{4}-\d{2}\/[0-9a-f-]{36}(\.[a-z0-9]+)?$/),
+    })
+    .optional(),
 });
 
 const ExtractedPdfItemsSchema = z.object({
@@ -304,6 +312,7 @@ async function saveBatchNcmClassifications(
           total_itens_lote: data.total_itens_lote ?? data.resultados.length,
           indice_item_lote: index + 1,
           ncm_informado: result.ncm_informado,
+          anexos: data.arquivo ? [data.arquivo] : [],
         },
       })
       .select("id")

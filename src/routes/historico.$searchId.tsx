@@ -1,4 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { useServerFn } from "@tanstack/react-start";
+import { toast } from "sonner";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
 import {
@@ -11,10 +13,12 @@ import {
 import { RequireAuth, AuthGuardFallback } from "@/components/RequireAuth";
 import { Toaster } from "@/components/ui/sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { criarLinkDownload } from "@/lib/arquivos.functions";
 import type { Tables } from "@/integrations/supabase/types";
 import {
   AlertTriangle,
   ArrowLeft,
+  Download,
   FileBadge2,
   GitBranch,
   HelpCircle,
@@ -24,6 +28,7 @@ import {
 } from "lucide-react";
 
 type SearchRow = Tables<"ncm_searches">;
+type Anexo = { name: string; path?: string };
 type NcmResultRow = Tables<"ncm_results">;
 
 export const Route = createFileRoute("/historico/$searchId")({
@@ -43,6 +48,28 @@ function HistoricoDetailPage() {
   const [result, setResult] = useState<NcmResultRow | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [baixando, setBaixando] = useState<number | null>(null);
+  const criarLink = useServerFn(criarLinkDownload);
+
+  const anexos =
+    (search?.atributos as { anexos?: Anexo[] } | null | undefined)?.anexos ??
+    [];
+
+  async function baixarArquivo(indice: number) {
+    setBaixando(indice);
+    try {
+      const { url } = await criarLink({ data: { searchId, indice } });
+      const link = document.createElement("a");
+      link.href = url;
+      link.click();
+    } catch (e) {
+      toast.error("Não foi possível baixar o arquivo.", {
+        description: e instanceof Error ? e.message : undefined,
+      });
+    } finally {
+      setBaixando(null);
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -54,7 +81,7 @@ function HistoricoDetailPage() {
       const [searchResponse, resultResponse] = await Promise.all([
         supabase
           .from("ncm_searches")
-          .select("id, query, created_at")
+          .select("id, query, atributos, created_at")
           .eq("id", searchId)
           .maybeSingle(),
         supabase
@@ -145,6 +172,45 @@ function HistoricoDetailPage() {
                   </div>
                 ) : result ? (
                   <div className="space-y-4">
+                    {anexos.length > 0 && (
+                      <div className="rounded-lg border border-border/60 bg-muted/20 px-4 py-3">
+                        <div className="mb-2 font-medium">
+                          Arquivo(s) original(is)
+                        </div>
+                        <ul className="space-y-2 text-sm">
+                          {anexos.map((anexo, index) => (
+                            <li
+                              key={index}
+                              className="flex items-center justify-between gap-3"
+                            >
+                              <span className="min-w-0 break-words">
+                                {anexo.name}
+                              </span>
+                              {anexo.path ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={baixando !== null}
+                                  onClick={() => baixarArquivo(index)}
+                                >
+                                  {baixando === index ? (
+                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                  ) : (
+                                    <Download className="h-4 w-4" />
+                                  )}
+                                  Baixar
+                                </Button>
+                              ) : (
+                                <span className="shrink-0 text-xs text-muted-foreground">
+                                  não guardado
+                                </span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                     <div className="grid gap-3 md:grid-cols-3 text-sm">
                       <DetailStat
                         label="Natureza funcional"

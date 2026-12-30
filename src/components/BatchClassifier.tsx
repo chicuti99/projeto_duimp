@@ -23,6 +23,8 @@ import {
   saveNcmBatchResults,
   type NcmBatchItem,
 } from "@/lib/ncm-batch.functions";
+import { criarEnvioArquivo } from "@/lib/arquivos.functions";
+import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -60,6 +62,7 @@ import {
   type MotivoReserva,
 } from "@/lib/ia-fallback";
 
+type ArquivoEnviado = { name: string; mimeType: string; path: string };
 type LoteGemini = { lote: number; motivo?: MotivoReserva };
 type Operacao = "importacao" | "exportacao" | "ambos";
 type PdfTextToken = {
@@ -92,6 +95,14 @@ const NCM_PATTERN = /\b(?:\d{4}\.\d{2}\.\d{2}|\d{8})\b/g;
 // Linhas da lista de conferência renderizadas por vez.
 const PREVIEW_PAGE = 100;
 const MAX_QUANTIDADE = 10_000;
+// Limite por arquivo do plano gratuito do Supabase (e do bucket).
+const MAX_ARQUIVO_SALVO_BYTES = 50 * 1024 * 1024;
+const MIME_POR_EXTENSAO: Record<string, string> = {
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xls: "application/vnd.ms-excel",
+  csv: "text/csv",
+  pdf: "application/pdf",
+};
 const PDF_OCR_MAX_PAGES = 25;
 const PDF_OCR_TARGET_WIDTH = 2600;
 const PDF_OCR_MIN_SCALE = 2.2;
@@ -715,6 +726,11 @@ export function BatchClassifier() {
   const extractPdfFn = useServerFn(extractNcmRowsFromPdfImages);
   const locateRowsFn = useServerFn(locateProductRows);
   const saveBatchFn = useServerFn(saveNcmBatchResults);
+  const criarEnvioFn = useServerFn(criarEnvioArquivo);
+  // Evita reenviar o mesmo arquivo se o usuário salvar mais de uma vez.
+  const enviadoRef = useRef<{ file: File; registro: ArquivoEnviado } | null>(
+    null,
+  );
   const [resultPage, setResultPage] = useState(1);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editDraft, setEditDraft] = useState<NcmBatchItem | null>(null);
@@ -1176,6 +1192,36 @@ export function BatchClassifier() {
     cancelEditingResult();
   }
 
+  // Devolve undefined se não der para guardar: o histórico é salvo mesmo assim.
+  async function guardarArquivo(file: File) {
+    if (enviadoRef.current?.file === file) return enviadoRef.current.registro;
+    try {
+      if (file.size > MAX_ARQUIVO_SALVO_BYTES) {
+        throw new Error("O arquivo passa de 50 MB.");
+      }
+      const extensao = file.name.split(".").pop()?.toLowerCase() ?? "";
+      const mimeType =
+        MIME_POR_EXTENSAO[extensao] ?? "application/octet-stream";
+      const { bucket, path, token } = await criarEnvioFn({
+        data: { nome: file.name },
+      });
+      const { error } = await supabase.storage
+        .from(bucket)
+        .uploadToSignedUrl(path, token, file, { contentType: mimeType });
+      if (error) throw error;
+
+      const registro = { name: file.name, mimeType, path };
+      enviadoRef.current = { file, registro };
+      return registro;
+    } catch (error) {
+      console.error("Erro ao guardar arquivo:", error);
+      toast.warning("O arquivo original não foi guardado", {
+        description: error instanceof Error ? error.message : undefined,
+      });
+      return undefined;
+    }
+  }
+
   async function saveResultsToHistory() {
     if (!results?.length || isSavingHistory) return;
     if (editingIndex !== null) {
@@ -1185,8 +1231,12 @@ export function BatchClassifier() {
 
     setIsSavingHistory(true);
     try {
+      const temClassificavel = results.some((r) => r.classificavel);
+      const arquivoSalvo =
+        arquivo && temClassificavel ? await guardarArquivo(arquivo) : undefined;
       const response = await saveBatchFn({
         data: {
+          arquivo: arquivoSalvo,
           resultados: results,
           operacao,
           contexto,
@@ -1384,6 +1434,7 @@ export function BatchClassifier() {
         </div>
         <p className="text-xs text-muted-foreground">
           {arquivo ? `Arquivo atual: ${arquivo.name}. ` : ""}
+          {arquivo ? "Ao salvar no histórico, ele também é guardado e fica disponível para a equipe. " : ""}
           Usamos esse número para conferir a leitura. Se não bater, tentamos ler
           o arquivo de outra forma, inclusive com IA.
         </p>

@@ -265,6 +265,11 @@ export function NcmClassifier() {
     },
     onSuccess: (data) => {
       console.log("sucesso1111:", data);
+      if (data.anexos_nao_guardados.length) {
+        toast.warning("Anexo não guardado no histórico", {
+          description: `A classificação foi concluída, mas não foi possível guardar: ${data.anexos_nao_guardados.join(", ")}.`,
+        });
+      }
       if (data.fonte_ia === "gemini") {
         toast.warning(FALLBACK_IA_TITULO, {
           description: descricaoFallback(data.motivo_reserva),
@@ -461,7 +466,8 @@ export function NcmClassifier() {
                     </div>
                     <div className="text-xs text-muted-foreground">
                       Até 2 arquivos PDF ou imagem para a IA ler ficha técnica,
-                      rótulo, catálogo ou foto do produto.
+                      rótulo, catálogo ou foto do produto. Eles ficam guardados no
+                      histórico, disponíveis para a equipe.
                     </div>
                   </div>
                 </div>
